@@ -1,0 +1,164 @@
+# Native start-up smoke of storytold/cadcraft#3685 (automatic fallback renderer), on Linux (Xvfb,
+# Mesa) and macOS (arm64, Metal). Builds the PR's exact head in the dev profile, because the
+# test switch CADCRAFT_GRAPHICS_FAULT is read only by debug builds. Each start is one process:
+# a fault run makes the first attempt's graphics fail, and smoke.py checks that the next attempt
+# opens a window that answers a command, that the app was built once, and that it quits cleanly.
+name: fallback-renderer smoke
+
+on:
+  push:
+    branches: [smoke/fallback-renderer]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "cadcraft commit to build (the PR head)"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CADCRAFT_SHA: ${{ inputs.sha || '634f7dd58eb6e74dc58bbca39db9deecea653afe' }}
+  CRAFT_FONTS_REF: b076417b5880bd4154bd22f00695b1d28c6bea83
+  CARGO_TERM_COLOR: never
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Smoke scripts
+        uses: actions/checkout@v4
+        with:
+          path: smoke
+          persist-credentials: false
+
+      - name: CADCraft at the exact head
+        uses: actions/checkout@v4
+        with:
+          repository: 2ez4gcx/cadcraft
+          ref: ${{ env.CADCRAFT_SHA }}
+          path: cadcraft
+          persist-credentials: false
+
+      - name: Check the commit
+        run: |
+          test "$(git -C cadcraft rev-parse HEAD)" = "$CADCRAFT_SHA"
+          git -C cadcraft log -1 --format='%H %s'
+          echo "I18N_REV=$(tr -d '[:space:]' < cadcraft/craft-i18n.rev)" >> "$GITHUB_ENV"
+
+      - name: craft-fonts
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ env.CRAFT_FONTS_REF }}
+          path: craft-fonts
+          persist-credentials: false
+
+      - name: craft-i18n
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-i18n
+          ref: ${{ env.I18N_REV }}
+          path: craft-i18n
+          persist-credentials: false
+
+      - name: Linux packages (build, Xvfb, Mesa llvmpipe and lavapipe)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev \
+            libxkbcommon-x11-0 libx11-xcb1 mesa-vulkan-drivers libvulkan1 libgl1-mesa-dri libegl1 libegl-mesa0 \
+            xvfb xauth imagemagick vulkan-tools mesa-utils
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -V && cargo -V
+
+      - name: Build the desktop app (dev profile)
+        working-directory: cadcraft
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_I18N_DIR: ${{ github.workspace }}/craft-i18n
+        run: cargo build -p cadcraft --locked
+
+      - name: Python for the driver
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install --quiet pillow
+
+      - name: Graphics on this runner
+        continue-on-error: true
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            vulkaninfo --summary 2>&1 | head -40 || true
+            xvfb-run -a glxinfo -B 2>&1 | head -20 || true
+          else
+            sw_vers; system_profiler SPDisplaysDataType || true
+          fi
+
+      - name: Smoke (Linux, Xvfb)
+        if: runner.os == 'Linux'
+        run: |
+          Xvfb :99 -screen 0 1920x1080x24 -nolisten tcp &
+          export DISPLAY=:99
+          sleep 3
+          EXE="$PWD/cadcraft/target/debug/cadcraft"
+          SCREEN="import -display :99 -window root {path}"
+          fail=0
+          run() { venv/bin/python smoke/smoke.py "$EXE" "$@" --screen "$SCREEN" || fail=1; }
+          run baseline out/baseline --expect window --min-attempts 1
+          run fault-draw out/fault-draw --env CADCRAFT_GRAPHICS_FAULT=0:draw --expect window --min-attempts 2
+          run fault-stencil out/fault-stencil --env CADCRAFT_GRAPHICS_FAULT=0:stencil --expect window --min-attempts 2
+          run fault-adapter out/fault-adapter --env CADCRAFT_GRAPHICS_FAULT=0:adapter --expect window --min-attempts 2
+          exit $fail
+
+      - name: Smoke (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          EXE="$PWD/cadcraft/target/debug/cadcraft"
+          SCREEN="screencapture -x {path}"
+          fail=0
+          run() { venv/bin/python smoke/smoke.py "$EXE" "$@" --screen "$SCREEN" || fail=1; }
+          run baseline out/baseline --expect window --min-attempts 1
+          run fault-stencil out/fault-stencil --env CADCRAFT_GRAPHICS_FAULT=0:stencil --expect window --min-attempts 2
+          # macOS has Metal only, and no software adapter that I know of: an adapter or draw
+          # failure is expected to end the start with the first error after the software attempt.
+          run fault-draw out/fault-draw --env CADCRAFT_GRAPHICS_FAULT=0:draw --expect exit --min-attempts 2
+          exit $fail
+
+      - name: Summary
+        if: always()
+        run: |
+          for r in out/*/result.json; do
+            [ -f "$r" ] || continue
+            venv/bin/python - "$r" <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          print(f"### {r['scenario']} ({', '.join(r['env']) or 'no fault'})")
+          print(f"attempts {r.get('attempts')}, renderer {r.get('renderer')}, exit {r.get('exit_code')}, failures {r['failures'] or 'none'}")
+          print("```")
+          print("\n".join(r.get("log_lines", [])))
+          print("```")
+          EOF
+          done
+
+      - name: Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.os }}
+          path: |
+            out/**/result.json
+            out/**/graphics-lines.txt
+            out/**/*.png
+            out/**/stderr.txt
+            out/**/config/logs/*.log
+          if-no-files-found: warn
