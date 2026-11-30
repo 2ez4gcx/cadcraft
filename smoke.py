@@ -138,13 +138,18 @@ try:
                 result[f"app_screenshot_{stage}"] = ask("ui.screenshot", {"path": str(shots[stage])}).get("ok")
                 result[f"screen_{stage}"] = screen(out / f"{a.name}-screen-{stage}.png")
             t = time.time()
-            reply = ask("cmdline.script", {"text": "LINE 0,0 200,100\nZOOM E\n"})
+            # A space ends an input and an empty one is Enter: the space after the second point ends LINE.
+            reply = ask("cmdline.script", {"text": "LINE 0,0 200,100 \nZOOM E\n"})
             result["command_seconds"] = round(time.time() - t, 3)
             result["command_reply"] = {"ok": reply.get("ok"), "output": (reply.get("result") or {}).get("output"), "error": reply.get("error")}
             check("a command sent to the window returns", reply.get("ok") is True, result["command_reply"])
             time.sleep(1.5)
             inspect = ask("ui.inspect")["result"]
             result["session_after"] = inspect.get("session")
+            ents = [((result.get(k) or {}).get("documents") or [{}])[0].get("entities") for k in ("session_before", "session_after")]
+            prompt = (result["session_after"] or {}).get("prompt")
+            result["entities"] = ents
+            check("the line was added and the command line is back at Command:", ents[0] is not None and ents[1] == ents[0] + 1 and prompt == "Command:", {"entities": ents, "prompt": prompt})
             shots["after"] = out / f"{a.name}-app-after.png"
             result["app_screenshot_after"] = ask("ui.screenshot", {"path": str(shots["after"])}).get("ok")
             result["screen_after"] = screen(out / f"{a.name}-screen-after.png")
