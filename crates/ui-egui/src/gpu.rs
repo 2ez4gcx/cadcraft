@@ -35,6 +35,10 @@ const INSTANCE_SIZE: usize = 28;
 const CHUNK: usize = 4_194_300;
 /// Point markers are 1.5 × 1.5 points (as on the CPU path).
 const POINT_SIZE: f32 = 1.5;
+/// How many primitives [`build_mesh_until`] counts or converts between two looks at its cancel
+/// check. Asking is one atomic load, a small share of a batch's work, and a build cancelled while
+/// it converts does at most one more batch before it stops.
+const CANCEL_CHECK_PRIMS: usize = 64;
 
 /// How the native window presents frames (`NativeOptions::wgpu_options.surface`).
 ///
@@ -187,14 +191,30 @@ fn premultiplied(c: Rgb, a: u8) -> [u8; 4] {
 /// with "capacity overflow" (#1603). For a list within the display budget (`MAX_DISPLAY_POINTS`,
 /// 64M points) no array here passes 1.8 GB.
 pub fn build_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) -> MeshData {
+    // Never cancelled, so always `Some`.
+    build_mesh_until(list, origin, bg, lwdisplay, || false).unwrap_or_default()
+}
+
+/// [`build_mesh`] that gives up once `cancelled` returns true: `None` then, and the vertex data
+/// made so far is dropped. It is asked before each batch of [`CANCEL_CHECK_PRIMS`] primitives,
+/// both while the arrays are counted and while they are filled, so it must be cheap (the canvas
+/// reads an atomic flag); a background rebuild the view no longer needs (`canvas::rebuild`) then
+/// stops within a batch instead of converting the rest of a list of millions of primitives
+/// (#3480). A list of no primitives is never asked.
+pub fn build_mesh_until(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool, mut cancelled: impl FnMut() -> bool) -> Option<MeshData> {
     let (mut lines, mut quads) = (0usize, 0usize);
-    for prim in &list.prims {
-        let n = list.points(prim).len();
-        match prim.kind {
-            Kind::Polyline if wide_width(prim.lw, lwdisplay).is_some() => quads = quads.saturating_add(n.saturating_sub(1)),
-            Kind::Polyline => lines = lines.saturating_add(n.saturating_sub(1).saturating_mul(2)),
-            Kind::Point => quads = quads.saturating_add(n.min(1)),
-            _ => {}
+    for batch in list.prims.chunks(CANCEL_CHECK_PRIMS) {
+        if cancelled() {
+            return None;
+        }
+        for prim in batch {
+            let n = list.points(prim).len();
+            match prim.kind {
+                Kind::Polyline if wide_width(prim.lw, lwdisplay).is_some() => quads = quads.saturating_add(n.saturating_sub(1)),
+                Kind::Polyline => lines = lines.saturating_add(n.saturating_sub(1).saturating_mul(2)),
+                Kind::Point => quads = quads.saturating_add(n.min(1)),
+                _ => {}
+            }
         }
     }
     let mut m = MeshData {
@@ -204,55 +224,60 @@ pub fn build_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) ->
         breaks: Vec::new(),
         uploaded: None,
     };
-    for prim in &list.prims {
-        let col = premultiplied(prim.display_rgb(bg), prim.alpha());
-        let pts = list.points(prim);
-        match prim.kind {
-            Kind::Polyline => match wide_width(prim.lw, lwdisplay) {
-                Some(w) => {
-                    for s in pts.windows(2) {
-                        if let [a, b] = s {
-                            push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), col, w, 0.0);
+    for batch in list.prims.chunks(CANCEL_CHECK_PRIMS) {
+        if cancelled() {
+            return None;
+        }
+        for prim in batch {
+            let col = premultiplied(prim.display_rgb(bg), prim.alpha());
+            let pts = list.points(prim);
+            match prim.kind {
+                Kind::Polyline => match wide_width(prim.lw, lwdisplay) {
+                    Some(w) => {
+                        for s in pts.windows(2) {
+                            if let [a, b] = s {
+                                push_instance(&mut m.quads, rel(*a, origin), rel(*b, origin), col, w, 0.0);
+                            }
+                        }
+                    }
+                    None => {
+                        for s in pts.windows(2) {
+                            if let [a, b] = s {
+                                push_vertex(&mut m.lines, rel(*a, origin), col);
+                                push_vertex(&mut m.lines, rel(*b, origin), col);
+                            }
+                        }
+                    }
+                },
+                Kind::Tris => {
+                    for t in pts.as_chunks::<3>().0 {
+                        for q in t {
+                            push_vertex(&mut m.tris, rel(*q, origin), col);
                         }
                     }
                 }
-                None => {
-                    for s in pts.windows(2) {
-                        if let [a, b] = s {
-                            push_vertex(&mut m.lines, rel(*a, origin), col);
-                            push_vertex(&mut m.lines, rel(*b, origin), col);
+                Kind::Mask => {
+                    m.breaks.push([m.tri_vertices(), m.line_vertices(), m.quad_instances()]);
+                    for t in pts.as_chunks::<3>().0 {
+                        for q in t {
+                            push_vertex(&mut m.tris, rel(*q, origin), [bg.0, bg.1, bg.2, 255]);
                         }
                     }
                 }
-            },
-            Kind::Tris => {
-                for t in pts.as_chunks::<3>().0 {
-                    for q in t {
-                        push_vertex(&mut m.tris, rel(*q, origin), col);
+                Kind::Point => {
+                    if let Some(q) = pts.first() {
+                        let p = rel(*q, origin);
+                        push_instance(&mut m.quads, p, p, col, POINT_SIZE, 0.0);
                     }
                 }
+                // Drawn on the CPU each frame (clipped to the view).
+                Kind::Infinite { .. } => {}
+                // Drawn by the canvas as a textured mesh.
+                Kind::Image { .. } => {}
             }
-            Kind::Mask => {
-                m.breaks.push([m.tri_vertices(), m.line_vertices(), m.quad_instances()]);
-                for t in pts.as_chunks::<3>().0 {
-                    for q in t {
-                        push_vertex(&mut m.tris, rel(*q, origin), [bg.0, bg.1, bg.2, 255]);
-                    }
-                }
-            }
-            Kind::Point => {
-                if let Some(q) = pts.first() {
-                    let p = rel(*q, origin);
-                    push_instance(&mut m.quads, p, p, col, POINT_SIZE, 0.0);
-                }
-            }
-            // Drawn on the CPU each frame (clipped to the view).
-            Kind::Infinite { .. } => {}
-            // Drawn by the canvas as a textured mesh.
-            Kind::Image { .. } => {}
         }
     }
-    m
+    Some(m)
 }
 
 /// Vertex data drawing primitives `prims` of `list` in `color` (the selection highlight), as on
@@ -1041,6 +1066,61 @@ mod tests {
                 naga::back::glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, naga::proc::BoundsCheckPolicies::default()).unwrap();
             w.write().unwrap();
             assert!(out.contains("#version 300 es"), "{entry}");
+        }
+    }
+
+    /// `prims` polylines of `points` points each (all over the same vertices).
+    fn polylines(prims: usize, points: usize) -> DisplayList {
+        let mut l = list();
+        let start = u32::try_from(l.verts.len()).unwrap_or(u32::MAX);
+        l.verts.extend((0..points).map(|i| Vec2::new(i as f64, (i % 2) as f64)));
+        let template = l.prims.first().copied().map(|p| DPrim { start, len: u32::try_from(points).unwrap_or(u32::MAX), ..p });
+        l.prims = template.into_iter().cycle().take(prims).collect();
+        l
+    }
+
+    #[test]
+    fn mesh_builds_ask_whether_they_are_cancelled_as_they_go() {
+        // Three batches of primitives.
+        let n = 3 * CANCEL_CHECK_PRIMS;
+        let l = polylines(n, 3);
+        let mut asked = 0;
+        let Some(m) = build_mesh_until(&l, Vec2::ZERO, Rgb(0, 0, 0), false, || {
+            asked += 1;
+            false
+        }) else {
+            panic!("never cancelled")
+        };
+        assert_eq!(m.line_vertices(), n * 2 * 2, "every polyline converted");
+        // Asked more often than there are batches (while filling the arrays too, not only while
+        // counting them), and at most once per batch in each.
+        assert!(asked > n / CANCEL_CHECK_PRIMS && asked <= 2 * (n / CANCEL_CHECK_PRIMS + 1), "asked {asked} times");
+    }
+
+    #[test]
+    fn a_cancelled_mesh_build_stops_at_its_next_check() {
+        let l = polylines(3 * CANCEL_CHECK_PRIMS, 3);
+        let mut checks = 0;
+        assert!(
+            build_mesh_until(&l, Vec2::ZERO, Rgb(0, 0, 0), false, || {
+                checks += 1;
+                false
+            })
+            .is_some()
+        );
+        // Cancelled at any of its checks (while counting the arrays or while filling them):
+        // nothing is made, and it is not asked again.
+        for when in 1..=checks {
+            let mut asked = 0;
+            assert!(
+                build_mesh_until(&l, Vec2::ZERO, Rgb(0, 0, 0), false, || {
+                    asked += 1;
+                    asked == when
+                })
+                .is_none(),
+                "cancelled at check {when}"
+            );
+            assert_eq!(asked, when);
         }
     }
 
