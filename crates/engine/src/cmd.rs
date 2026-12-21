@@ -62,7 +62,7 @@ mod txt2mtxt;
 pub use txt2mtxt::Txt2MtxtOptions;
 mod ucs;
 mod utility;
-mod view;
+pub(crate) mod view;
 
 pub mod curves;
 pub mod helpers;
