@@ -104,14 +104,20 @@ fn purge_and_layer_delete_keep_a_layer_only_xdata_names() {
 #[test]
 fn a_layout_saved_as_a_drawing_keeps_the_layers_its_xdata_names() {
     crate::refedit_xref::hooks();
+    cadcraft_io::dwg_worker::allow_in_process();
     let dir = folder("saveas");
-    let mut s = scene();
-    let path = dir.0.join("sheet.dxf");
-    s.execute("layout.saveas", &json!({ "name": "Layout1", "path": path.to_string_lossy() })).unwrap();
-    let back = cadcraft_io::read(&std::fs::read(&path).unwrap(), &path).unwrap();
-    assert!(values(&back, 1003).contains(&"InLayout".to_string()), "{:?}", values(&back, 1003));
-    assert_no_dangling(&back, "layout.saveas");
-    assert!(!has_layer(&back, "Unused"));
+    // A DWG holds a 1003 value as the layer's handle, so without the layer the name is lost.
+    for file in ["sheet.dwg", "sheet.dxf"] {
+        let mut s = scene();
+        let path = dir.0.join(file);
+        s.execute("layout.saveas", &json!({ "name": "Layout1", "path": path.to_string_lossy() })).unwrap();
+        let back = cadcraft_io::read(&std::fs::read(&path).unwrap(), &path).unwrap();
+        for code in [1003, 1000] {
+            assert!(values(&back, code).contains(&"InLayout".to_string()), "{file} {code}: {:?}", values(&back, code));
+        }
+        assert_no_dangling(&back, file);
+        assert!(has_layer(&back, "InLayout") && !has_layer(&back, "Unused"), "{file}");
+    }
 }
 
 #[test]
