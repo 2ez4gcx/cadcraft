@@ -24,7 +24,6 @@ fn is_set(cancel: Option<&AtomicBool>) -> bool {
 }
 
 pub(super) fn draw(b: &mut Builder, ctx: &Ctx, e: &Entity, h: &Hatch, rgb: Ink, lw: f32, tol: f64) {
-    let loops = fill_loops(h, tol);
     // Gradient and background colours given ByLayer follow the hatch's own layer.
     let layer = if e.common.layer == "0" { ctx.block_layer.as_deref().unwrap_or("0") } else { e.common.layer.as_str() };
     let layer_color = ctx.layer_color(layer).unwrap_or(Color::Index(7));
@@ -33,9 +32,14 @@ pub(super) fn draw(b: &mut Builder, ctx: &Ctx, e: &Entity, h: &Hatch, rgb: Ink, 
     let stretch = max_scale(&ctx.xf);
     let px = if stretch > 1e-12 { b.opts.min_dash / 2.0 / stretch } else { 0.0 };
     let dense = b.opts.fill && reads_solid(ctx.d, h, px);
-    if h.solid || h.pattern.eq_ignore_ascii_case("SOLID") || h.gradient.is_some() || dense {
-        if b.opts.fill {
-            let tris = b.region_tris(&loops);
+    let solid = h.solid || h.pattern.eq_ignore_ascii_case("SOLID") || h.gradient.is_some() || dense;
+    let (loops, region) = drawn_region(h, tol, b.opts.coarser_hatches, b.opts.fill && (solid || h.background.is_some()));
+    let tris = region.map(|(tris, whole)| {
+        b.list.truncated |= !whole;
+        tris
+    });
+    if solid {
+        if let Some(tris) = tris {
             match &h.gradient {
                 Some(g) => gradient(b, ctx, g, layer_color, &tris),
                 None => b.tris(ctx, rgb, &tris),
@@ -43,10 +47,7 @@ pub(super) fn draw(b: &mut Builder, ctx: &Ctx, e: &Entity, h: &Hatch, rgb: Ink, 
         }
         return;
     }
-    if let Some(bg) = h.background
-        && b.opts.fill
-    {
-        let tris = b.region_tris(&loops);
+    if let (Some(bg), Some(tris)) = (h.background, tris) {
         b.tris(ctx, ink(bg, layer_color, ctx.block_color), &tris);
     }
     // The area being looked at, in the hatch's units.
@@ -63,6 +64,29 @@ pub(super) fn draw(b: &mut Builder, ctx: &Ctx, e: &Entity, h: &Hatch, rgb: Ink, 
             b.polyline(ctx, rgb, lw, &seg);
         }
     }
+}
+
+/// The loops of `h` as [`fill_loops`] gives them and, with `fill`, the triangles of their region and
+/// whether those cover it all. While the loops are too many to fill whole, or to test for the islands
+/// the style leaves out, the arcs are sampled again, `coarser` times flatter in turn: slightly flatter
+/// arcs are better than a missing fill.
+fn drawn_region(h: &Hatch, tol: f64, coarser: &[f64], fill: bool) -> (Vec<Vec<Vec2>>, Option<(Vec<Vec2>, bool)>) {
+    let sampled = |tol: f64| {
+        let (loops, styled) = styled_loops(h, tol);
+        let loops: Vec<Vec<Vec2>> = loops.into_iter().map(|(_, l)| l).collect();
+        let region = fill.then(|| super::fill::triangulate_evenodd_whole(&loops));
+        let fits = styled && region.as_ref().is_none_or(|(_, whole)| *whole);
+        (fits, loops, region)
+    };
+    let (mut fits, mut loops, mut region) = sampled(tol);
+    let curved = h.loops.iter().flat_map(|l| &l.vertices).any(|v| v.bulge != 0.0);
+    for factor in coarser.iter().filter(|_| curved) {
+        if fits {
+            break;
+        }
+        (fits, loops, region) = sampled(tol * factor);
+    }
+    (loops, region)
 }
 
 /// Upper bound on loop count × vertex count for island detection (the nesting test compares
@@ -190,6 +214,12 @@ pub fn fill_loops(h: &Hatch, tol: f64) -> Vec<Vec<Vec2>> {
 
 /// [`fill_loops`] with the index in `h.loops` of each loop kept (AREA measures those exactly).
 pub fn fill_loop_indices(h: &Hatch, tol: f64) -> Vec<(usize, Vec<Vec2>)> {
+    styled_loops(h, tol).0
+}
+
+/// [`fill_loop_indices`], and whether the island style was applied: false when the loops are too many
+/// to test ([`MAX_ISLAND_WORK`]), and all are kept.
+fn styled_loops(h: &Hatch, tol: f64) -> (Vec<(usize, Vec<Vec2>)>, bool) {
     // One point budget for all the loops: many short arcs across loops must not add up unbounded.
     let mut budget = cadcraft_geom::MAX_TESSELLATED_POINTS;
     // Source loops that are the same boundary up to start vertex and winding are tessellated once and
@@ -213,14 +243,14 @@ pub fn fill_loop_indices(h: &Hatch, tol: f64) -> Vec<(usize, Vec<Vec2>)> {
     let max_depth = match h.style {
         1 => 1,
         2 => 0,
-        _ => return loops,
+        _ => return (loops, true),
     };
     let verts: usize = loops.iter().map(|(_, l)| l.len()).sum();
     if loops.len().saturating_mul(verts) > MAX_ISLAND_WORK {
-        return loops;
+        return (loops, false);
     }
     let depths = nesting_depths(&loops.iter().map(|(_, l)| l.as_slice()).collect::<Vec<_>>());
-    loops.into_iter().zip(depths).filter(|(_, depth)| *depth <= max_depth).map(|(l, _)| l).collect()
+    (loops.into_iter().zip(depths).filter(|(_, depth)| *depth <= max_depth).map(|(l, _)| l).collect(), true)
 }
 
 /// Start index of the least rotation of `s` (two-pointer scan, O(n)).
@@ -889,6 +919,73 @@ mod tests {
     use super::*;
     use cadcraft_doc::{Hatch, HatchLoop};
     use cadcraft_geom::PolyVertex;
+
+    /// A solid hatch of the round loops `(x, y, radius)`, each two half circles.
+    fn discs(loops: impl IntoIterator<Item = (f64, f64, f64)>, style: u8) -> Hatch {
+        let arc = |x: f64, y: f64| PolyVertex { bulge: 1.0, ..PolyVertex::new(Vec2::new(x, y)) };
+        let disc = |(x, y, r): (f64, f64, f64)| HatchLoop {
+            vertices: vec![arc(x - r, y), arc(x + r, y)],
+            outer: true,
+            boundary_flags: None,
+            sources: vec![],
+        };
+        Hatch {
+            origin: Vec2::ZERO,
+            pattern: "SOLID".into(),
+            solid: true,
+            loops: loops.into_iter().map(disc).collect(),
+            scale: 1.0,
+            angle: 0.0,
+            associative: false,
+            style,
+            elevation: 0.0,
+            gradient: None,
+            background: None,
+            pattern_lines: vec![],
+            pixel_size: None,
+        }
+    }
+
+    /// `n` separate discs of radius 3 in rows.
+    fn in_rows(n: usize) -> impl Iterator<Item = (f64, f64, f64)> {
+        (0..n).map(|i| ((i % 80) as f64 * 7.0, (i / 80) as f64 * 7.0, 3.0))
+    }
+
+    /// The area `h` fills, and whether all of it was filled.
+    fn filled(h: &Hatch, tol: f64, coarser: &[f64]) -> (f64, bool) {
+        let (tris, whole) = drawn_region(h, tol, coarser, true).1.unwrap();
+        (tris.chunks(3).map(|t| ((t[1] - t[0]).cross(t[2] - t[0]) / 2.0).abs()).sum(), whole)
+    }
+
+    /// Thousands of small discs, sampled finely enough to pass the fill's edge limit, are still filled
+    /// when their arcs may be flatter, at the first step (4,000) or the last (8,000).
+    #[test]
+    fn many_finely_drawn_discs_are_still_filled() {
+        for n in [4000, 8000] {
+            let h = discs(in_rows(n), 0);
+            assert!(!filled(&h, 0.005, &[]).1, "{n} discs fit without it");
+            let (area, whole) = filled(&h, 0.005, &[3.0, 10.0]);
+            let want = n as f64 * std::f64::consts::PI * 9.0;
+            assert!(whole && (area / want - 1.0).abs() < 0.03, "filled {area} of {want}");
+        }
+    }
+
+    /// The Ignore style still leaves out a disc inside another when the loops are sampled finely.
+    #[test]
+    fn many_finely_drawn_discs_keep_their_island_style() {
+        let h = discs(in_rows(599).chain([(0.0, 0.0, 2.9)]), 2);
+        assert_eq!(drawn_region(&h, 0.005, &[], true).0.len(), 600);
+        assert_eq!(drawn_region(&h, 0.005, &[3.0, 10.0], true).0.len(), 599);
+    }
+
+    /// A caller that doesn't ask for flatter arcs (the screen, SVG, PNG) gets the shape it asked for,
+    /// also where separate discs are too many to test for islands.
+    #[test]
+    fn separate_discs_too_many_to_test_for_islands_keep_their_shape() {
+        let [plain, ignore] = [0, 2].map(|style| discs(in_rows(2000), style));
+        assert!(!styled_loops(&ignore, 0.05).1, "few enough to test");
+        assert_eq!(drawn_region(&ignore, 0.05, crate::Options::default().coarser_hatches, true), drawn_region(&plain, 0.05, &[], true));
+    }
 
     #[test]
     fn fill_loops_deduplicates_coincident_loops() {
