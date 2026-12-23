@@ -640,6 +640,17 @@ struct Row {
     error: Option<String>,
     kind: String,
     description: String,
+    /// A dimensional row's constraint.
+    constraint: Option<u32>,
+}
+
+/// Why the Parameters Manager's last command was refused: said of `drawing` as it then was, and
+/// last shown in the egui pass `pass`.
+#[derive(Clone)]
+struct Refusal {
+    drawing: Option<(u64, u64)>,
+    pass: u64,
+    why: String,
 }
 
 /// The Parameters Manager (PARAMETERS): name / expression / value; edit, add, delete.
@@ -654,7 +665,24 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
         .unwrap_or_default();
     let filter_id = egui::Id::unique("par_filter");
     let mut filter = ctx.data_mut(|d| d.get_temp::<String>(filter_id)).unwrap_or_default();
-    let mut action: Option<Value> = None;
+    // The command an edit or a button asks for, with its parameters. A click on Delete also ends
+    // the edit that had the keyboard, so the two are kept apart and both run.
+    let mut action: Option<(&str, Value)> = None;
+    let mut delete: Option<(&str, Value)> = None;
+    // A refusal is shown until the next command, until the drawing changes, or until a pass goes
+    // by without this window, however it was closed.
+    let refusal_id = egui::Id::unique("par_refusal");
+    let drawing = app.session.state().map(|st| (st.uid, st.revision)).ok();
+    let pass = ctx.cumulative_pass_nr();
+    let refusal = ctx.data_mut(|d| d.get_temp::<Refusal>(refusal_id)).filter(|r| r.drawing == drawing && r.pass + 1 >= pass);
+    ctx.data_mut(|d| match &refusal {
+        Some(r) => {
+            d.insert_temp(refusal_id, Refusal { pass, ..r.clone() });
+        }
+        None => {
+            d.remove::<Refusal>(refusal_id);
+        }
+    });
     // The name being renamed in place: (old name, text typed so far).
     let rename_id = egui::Id::unique("par_rename");
     let mut renaming = ctx.data_mut(|d| d.get_temp::<(String, String)>(rename_id));
@@ -670,12 +698,22 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
                     while rows.iter().any(|r| r.name == format!("user{n}")) {
                         n += 1;
                     }
-                    action = Some(json!({ "name": format!("user{n}"), "expr": "1" }));
+                    action = Some(("parameters", json!({ "name": format!("user{n}"), "expr": "1" })));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::tl!("Search for parameter")).desired_width(170.0))
                         .accessible_name(crate::tl!("Search for parameter"));
                 });
+            });
+            // The line is there even with nothing to say: the table does not move under the
+            // pointer, and the ids of its rows, and so the keyboard focus, stay.
+            ui.scope(|ui| {
+                ui.set_min_height(ui.text_style_height(&egui::TextStyle::Body));
+                if let Some(r) = &refusal {
+                    let shown = ui.colored_label(t.warn, &r.why);
+                    // Focus stays where it was, so the refusal is announced.
+                    ui.ctx().accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                }
             });
             ui.separator();
             let f = filter.to_ascii_lowercase();
@@ -695,7 +733,7 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
                             if let Some((old, buf)) = renaming.as_mut().filter(|(old, _)| *old == r.name) {
                                 if let Some(name) = rename_field(ui, rename_id.with("te"), old, buf) {
                                     if !name.is_empty() && name != *old {
-                                        action = Some(json!({ "name": old.clone(), "rename": name }));
+                                        action = Some(("parameters", json!({ "name": old.clone(), "rename": name })));
                                     }
                                     renaming = None;
                                 }
@@ -708,7 +746,7 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
                             }
                             let id = egui::Id::unique(("par_expr", &r.name));
                             if let Some(v) = expr_field(ui, id, &r.expr, name_label) {
-                                action = Some(json!({ "name": r.name, "expr": v }));
+                                action = Some(("parameters", json!({ "name": r.name, "expr": v })));
                             }
                             match (&r.value, &r.error) {
                                 (Some(v), _) => ui.label(trim_num(*v, 4)),
@@ -720,12 +758,14 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
                             ui.label(
                                 egui::RichText::new(crate::i18n::t(if kind == "user" { "User" } else { r.description.as_str() })).color(t.text_dim),
                             );
-                            if kind == "user" {
-                                if ui.small_button(crate::tl!("Delete")).clicked() {
-                                    action = Some(json!({ "delete": r.name }));
-                                }
-                            } else {
-                                ui.label("");
+                            // A dimensional row deletes its constraint (#2579).
+                            // Its accessible name says which row's it is.
+                            let button = ui.small_button(crate::tl!("Delete")).accessible_name(format!("{} {}", crate::tl!("Delete"), r.name));
+                            if button.clicked() {
+                                delete = Some(match r.constraint {
+                                    Some(id) => ("delconstraint", json!({ "ids": [id] })),
+                                    None => ("parameters", json!({ "delete": r.name })),
+                                });
                             }
                             ui.end_row();
                         }
@@ -741,8 +781,25 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
             d.remove_temp::<(String, String)>(rename_id);
         }
     });
-    if let Some(p) = action {
-        let _ = app.run("parameters", p);
+    let commands = [action, delete];
+    if commands.iter().any(Option::is_some) {
+        let mut why = None;
+        for (command, p) in commands.into_iter().flatten() {
+            if let Err(e) = app.run(command, p) {
+                why = Some(e);
+            }
+        }
+        let drawing = app.session.state().map(|st| (st.uid, st.revision)).ok();
+        ctx.data_mut(|d| match why {
+            Some(why) => {
+                d.insert_temp(refusal_id, Refusal { drawing, pass, why });
+            }
+            None => {
+                d.remove::<Refusal>(refusal_id);
+            }
+        });
+        // The refusal is drawn on the next frame, which nothing else may ask for.
+        ctx.request_repaint();
     }
 }
 
