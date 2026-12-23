@@ -12,6 +12,7 @@
 //! registers an application name.
 
 use std::collections::HashMap;
+use std::f64::consts::{PI, TAU};
 
 use std::sync::{Arc, Mutex};
 
@@ -280,7 +281,7 @@ fn point_group(code: i32) -> bool {
 /// Groups 50–58 are angles: degrees in a DXF file, radians in entity lists (DXF Reference,
 /// group code value types). `f` converts each one; an MTEXT's 50 after its column type (75) is
 /// a column height.
-fn convert_angles(kind: &str, tags: &mut [Tag], f: fn(f64) -> f64) {
+pub(super) fn convert_angles(kind: &str, tags: &mut [Tag], f: fn(f64) -> f64) {
     let mtext = kind.eq_ignore_ascii_case("MTEXT");
     for t in tags {
         if mtext && t.code == 75 {
@@ -1099,6 +1100,8 @@ fn make_style(ctx: &mut Ctx<'_>, list: &Value, tags: &[Tag]) -> Value {
     else {
         return Value::Nil;
     };
+    // A file may hold a slant to the left as 345° instead of -15°, and `entget` lists it so.
+    let oblique = if oblique.abs() > PI { (oblique + PI).rem_euclid(TAU) - PI } else { oblique };
     // A shape-file record (70 bit 1) can't be made this way; STYLE's oblique limit is ±85°.
     if flags & 1 != 0 || oblique.abs() > 85f64.to_radians() {
         return Value::Nil;
