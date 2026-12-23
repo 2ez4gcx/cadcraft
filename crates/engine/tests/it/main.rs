@@ -67,6 +67,7 @@ mod dim_nested_circle;
 mod dim_properties;
 mod dim_radial_inside;
 mod dim_radial_outside;
+mod dim_radial_text_above;
 mod dim_style_menu;
 mod dim_text_frame;
 mod dim_vars;
