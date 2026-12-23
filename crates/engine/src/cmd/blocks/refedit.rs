@@ -703,6 +703,9 @@ fn commit_block(nd: &mut Drawing, r: &RefEdit) -> Result<usize> {
     if references_block(nd, &ents, &r.block) {
         return Err(bad("refclose", format!("Block \"{}\" would reference itself; remove that reference or use REFCLOSE Discard.", r.block)));
     }
+    if let Some(why) = super::roomtag::invalid_redefinition(nd, &key, ents.iter()) {
+        return Err(bad("refclose", why));
+    }
     let n = ents.len();
     let mut store = EntityStore::new();
     for e in ents {
@@ -735,7 +738,13 @@ fn write_back(nd: &Drawing, r: &RefEdit, x: &XrefSource) -> Result<Written> {
     let (mut src, read_as, _) = load::read_file(file).map_err(|e| bad("refclose", format!("{}: {e}", file.display())))?;
     // What is written over is what was just read, and that is the file the edit began with.
     unchanged(file, x, read_as)?;
+    // What the file's labels hold is told apart before the edit, which can change their samples.
+    super::roomtag::receive_source(&mut src, x.block.as_deref());
     let dropped = put_edit(nd, r, x, &mut src)?;
+    let mut src = Arc::new(src);
+    // A nested block edit changes only the labels drawn with that block, not others in a shared file.
+    super::roomtag::refresh_source(&mut src, x.block.as_deref())
+        .map_err(|why| bad("refclose", format!("{}: {why}; it is not written (REFCLOSE Discard ends the edit)", file.display())))?;
     // The xref is loaded again from the file: one it could no longer load is not written.
     let objects = load::object_count(&src);
     if objects > load::MAX_XREF_OBJECTS {
@@ -790,6 +799,11 @@ fn unchanged(file: &std::path::Path, x: &XrefSource, now: Option<load::Stamp>) -
 fn put_edit(nd: &Drawing, r: &RefEdit, x: &XrefSource, src: &mut Drawing) -> Result<usize> {
     let file = std::path::Path::new(&x.file);
     let blk = nd.block(&r.block).ok_or_else(|| bad("refclose", format!("block \"{}\" is gone", r.block)))?;
+    if let Some(name) = &x.block
+        && let Some(why) = super::roomtag::invalid_redefinition(src, name, blk.entities.iter().map(AsRef::as_ref))
+    {
+        return Err(bad("refclose", why));
+    }
     let prefix = format!("{}|", x.xref);
     let map: HashMap<Handle, Handle> = x.sources.iter().copied().collect();
     let mut store = EntityStore::new();
@@ -807,6 +821,9 @@ fn put_edit(nd: &Drawing, r: &RefEdit, x: &XrefSource, src: &mut Drawing) -> Res
         let mut e = (**e).clone();
         let source = map.get(&e.handle).copied();
         e.handle = source.unwrap_or_else(|| src.new_handle());
+        if source.is_none() {
+            super::roomtag::cut(&mut e);
+        }
         rename_into_source(&mut e, &prefix, &mut wanted);
         let host_assoc = match &mut e.kind {
             EntityKind::Dimension(dm) if !dm.assoc.is_empty() => {

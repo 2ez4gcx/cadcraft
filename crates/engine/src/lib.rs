@@ -118,6 +118,7 @@ pub struct Session {
     /// not in a drawing, so undo can't roll it back and give an edit's number out again.
     pub(crate) refedit_instances: u64,
     pub settings: Settings,
+    room_label_defaults: cmd::blocks::roomtag::Defaults,
     pub running: Option<Running>,
     /// How many commands were started, nested transparent ones left out.
     pub commands_started: u64,
@@ -266,6 +267,7 @@ impl Session {
             doc_epoch: 0,
             refedit_instances: 0,
             settings: Settings::default(),
+            room_label_defaults: Default::default(),
             running: None,
             commands_started: 0,
             inputs: 0,
