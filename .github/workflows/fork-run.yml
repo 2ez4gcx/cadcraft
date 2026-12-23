@@ -1,0 +1,125 @@
+# Test runs on this fork, started by hand. It never builds a release, pushes, comments or uses a secret.
+# The branch that holds this file has no application code: the code under test is the commit given as `head`.
+name: Fork run
+run-name: "${{ inputs.mode }} ${{ inputs.os }} ${{ inputs.head }} ${{ inputs.packages }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "tests: fmt, clippy, tests. red: the named tests pass at head and must fail on the old code. mutants: cargo-mutants on the change"
+        type: choice
+        options: [tests, red, mutants]
+        default: tests
+      head:
+        description: "Commit to test (full SHA)"
+        required: true
+      base:
+        description: "Commit to compare with (full SHA); needed for red and mutants. The merge base of the two is used"
+        default: ""
+      packages:
+        description: "Crates, separated by spaces, e.g. cadcraft-engine cadcraft-io"
+        required: true
+      filters:
+        description: "Test names (parts of them), separated by spaces; empty runs all tests of the crates (not for red)"
+        default: ""
+      keep:
+        description: "red only: changed files outside tests/ to keep from head, separated by spaces"
+        default: ""
+      os:
+        description: "Runner (mutants always runs on Linux)"
+        type: choice
+        options: [ubuntu-24.04, windows-latest]
+        default: ubuntu-24.04
+      shards:
+        description: "mutants only: number of jobs the mutants are split over (1 to 8)"
+        default: "4"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-run-${{ inputs.mode }}-${{ inputs.os }}-${{ inputs.head }}-${{ inputs.base }}-${{ inputs.packages }}-${{ inputs.filters }}-${{ inputs.keep }}-${{ inputs.shards }}
+  cancel-in-progress: true
+
+env:
+  MODE: ${{ inputs.mode }}
+  HEAD_SHA: ${{ inputs.head }}
+  BASE_SHA: ${{ inputs.base }}
+  PACKAGES: ${{ inputs.packages }}
+  FILTERS: ${{ inputs.filters }}
+  KEEP: ${{ inputs.keep }}
+  SHARDS: ${{ inputs.shards }}
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: check inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.check.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        run: bash scripts/fork_run.sh check
+
+  run:
+    name: ${{ inputs.mode }} ${{ matrix.shard }} (${{ inputs.mode == 'mutants' && 'ubuntu-24.04' || inputs.os }})
+    needs: check
+    runs-on: ${{ inputs.mode == 'mutants' && 'ubuntu-24.04' || inputs.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.check.outputs.shards) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Code under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .fork-tools
+          persist-credentials: false
+      - name: Prepare the tree
+        id: prepare
+        run: bash .fork-tools/scripts/fork_run.sh prepare
+      - name: Setup
+        # @main on purpose: the runner is set up as in the project's own gate of that day.
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: ${{ steps.prepare.outputs.fonts }}
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          tools: ${{ inputs.mode == 'mutants' && 'cargo-mutants@27.1.0' || '' }}
+          cache-job: fork
+          # An entry is never replaced, so only a run that builds the application itself may write it.
+          cache-save: ${{ inputs.mode == 'tests' && contains(format(' {0} ', inputs.packages), ' cadcraft ') }}
+      - name: Run
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: bash .fork-tools/scripts/fork_run.sh run
+      - name: Keep the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-run-${{ inputs.mode }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/fork-run
+          if-no-files-found: warn
+          retention-days: 14
