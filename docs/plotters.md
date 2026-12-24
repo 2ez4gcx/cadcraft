@@ -170,7 +170,9 @@ In the file name, characters other than letters, digits, spaces and `-_()+,` bec
   rectangle.
 
 Model-space PDF plots apply the device paper's margins as the printable area (#633; `io/src/pdf.rs`),
-as PNG plots do. SVG plots show a layout's whole sheet, or the model-space extents or window.
+as PNG plots do. SVG plots show a layout's whole sheet. If the page setup has a saved window, SVG
+places it on the printable area as PDF and PNG do. The drawing is clipped to the window and the
+printable area. In model space, SVG shows the extents or the window given.
 
 ## At the command line: -PLOT and -PAGESETUP
 
