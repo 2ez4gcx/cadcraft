@@ -1,8 +1,8 @@
 use crate::DisplayOnly;
 
 use super::{
-    Arc, Drag, Drawing, EngineError, Entity, Handle, Input, Origin, PendingWindow, Prompt, Result, Running, Session, Snapshot, Step, Value, Vec2,
-    Vec3, assoc, cmd, find_command, guard, pointmod, select, snap, sysvars,
+    Arc, Drag, Drawing, EngineError, Entity, Handle, Input, Origin, PendingInput, PendingWindow, Prompt, Result, Running, Session, Snapshot, Space,
+    Step, Value, Vec2, Vec3, assoc, cmd, find_command, guard, pointmod, select, snap, sysvars,
 };
 
 impl Session {
@@ -217,6 +217,7 @@ impl Session {
                 let doc_uid = st.uid;
                 if nested {
                     self.suspended = self.running.take();
+                    self.suspended_input = self.take_pending_input();
                 }
                 self.running = Some(Running { id: spec.id.to_string(), machine, before, started, selection_before, doc_uid });
                 self.pending_window = None;
@@ -321,6 +322,19 @@ impl Session {
         self.feed_typed = typed;
         let r = self.input_to_command(input);
         self.feed_typed = None;
+        // `'CAL` worked out a value for the prompt it was typed at. Given as a typed input of its
+        // own, it is also what a paused routine carries on after.
+        if let Some(a) = self.cal_answer.take()
+            && self.running.is_some()
+        {
+            let inputs = self.inputs;
+            let r = self.typed(&a);
+            // A distance that a point modifier takes (`<90`, TK) is no input of its own.
+            if self.inputs == inputs {
+                self.lisp_after_command_input();
+            }
+            return r;
+        }
         self.lisp_after_command_input();
         r
     }
@@ -720,6 +734,45 @@ impl Session {
         if let Some(outer) = self.suspended.take() {
             self.echo(format!("Resuming {} command.", outer.id.to_ascii_uppercase()));
             self.running = Some(outer);
+            let mut pending = std::mem::take(&mut self.suspended_input);
+            // Points given in another drawing or space do not come back; a typed selection mode
+            // starts over.
+            if pending.space != self.pick_space() {
+                pending.point_mods.clear();
+                pending.window = None;
+                if let Some(mode) = &mut pending.select_mode {
+                    mode.pts.clear();
+                }
+            }
+            self.point_mods = pending.point_mods;
+            self.pending_window = pending.window;
+            self.select_mode = pending.select_mode;
+            self.select_single = pending.select_single;
+            // The points given to the transparent command are not what `@` is measured from.
+            if let Some((p, z)) = pending.last_point {
+                self.last_point = p;
+                self.last_point_z = z;
+            }
+        }
+    }
+
+    /// Where a picked point lands: the document, the drawing the Block Editor has on show in it,
+    /// its tab and the MSPACE viewport entered.
+    fn pick_space(&self) -> Option<(u64, u64, Space, Option<Handle>)> {
+        let st = self.state().ok()?;
+        Some((st.uid, st.editor_epoch, st.space.clone(), st.active_viewport().map(|(h, _)| h)))
+    }
+
+    /// Take what is pending at the prompt, for a transparent command to run inside it.
+    fn take_pending_input(&mut self) -> PendingInput {
+        let has_points = self.pending_window.is_some() || self.select_mode.is_some() || self.point_mods.iter().any(|f| f.has_point());
+        PendingInput {
+            space: self.pick_space(),
+            last_point: has_points.then_some((self.last_point, self.last_point_z)),
+            point_mods: std::mem::take(&mut self.point_mods),
+            window: self.pending_window.take(),
+            select_mode: self.select_mode.take(),
+            select_single: std::mem::take(&mut self.select_single),
         }
     }
 
@@ -743,6 +796,7 @@ impl Session {
                     self.finish(nested, true);
                 }
                 self.running = self.suspended.take();
+                self.suspended_input = PendingInput::default();
             }
             let _ = self.feed(Some(Input::Cancel));
         } else {
