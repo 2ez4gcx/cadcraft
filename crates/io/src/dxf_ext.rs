@@ -6,7 +6,7 @@
 //!
 //! CADCraft's own data lives under the registered application `CADCRAFT` (xdata) and the
 //! named-object-dictionary entries `CADCRAFT_CONSTRAINTS`, `CADCRAFT_LAYERSTATES`,
-//! `CADCRAFT_PLOTSTYLES` (`_2`… when the tables are many), `CADCRAFT_HANDSEED` and `CADCRAFT_MLEADERSTYLE` (XRECORDs). Other
+//! `CADCRAFT_PLOTSTYLES` (and `_2`… after it), `CADCRAFT_HANDSEED` and `CADCRAFT_MLEADERSTYLE` (XRECORDs). Other
 //! readers keep or ignore them.
 
 use std::collections::HashMap;
@@ -1078,12 +1078,15 @@ pub(crate) fn parse_layer_states(text: &str) -> Option<Vec<LayerState>> {
     Some(p.states)
 }
 
-/// The drawing's plot style tables stored in the `CADCRAFT_PLOTSTYLES` XRECORD, and when they
-/// do not fit its [`MAX_PAYLOAD`], in the records `CADCRAFT_PLOTSTYLES_2`, `_3`… after it.
+/// The drawing's plot style tables stored in the `CADCRAFT_PLOTSTYLES` XRECORD and the records
+/// `CADCRAFT_PLOTSTYLES_2`, `_3`… after it.
 ///
-/// Version 1 holds indexed tables only. Version 2 is written when a table holds exact `#RRGGBB`
-/// entries or the tables go on in a further record: a build that reads version 1 only refuses the
-/// record instead of keeping the 255 indexed styles and dropping the rest (or the later tables).
+/// Version 2 marks a record whose tables hold exact `#RRGGBB` entries, which a build that reads
+/// version 1 only would drop. Such a build reads the first record alone, and what it doesn't read
+/// is gone once it saves the drawing. So the tables without those entries come first, as version
+/// 1, and the others go in records of their own after them. (A version 2 record can also hold
+/// tables without exact entries: every record was once marked so when one table had them or there
+/// were several records, and a table named like an earlier one with them still follows it there.)
 #[derive(Deserialize)]
 struct PlotStylesPayload {
     version: u32,
@@ -1098,8 +1101,7 @@ struct PlotStylesOut<'a> {
     tables: &'a [&'a PlotStyleTable],
 }
 
-/// Version of a plot style payload that needs a reader which knows exact RGB entries or more
-/// than one record.
+/// Version of a plot style payload that needs a reader which knows exact RGB entries.
 const PLOT_STYLES_VERSION_RGB: u32 = 2;
 
 /// The key of the `n`th (from 1) XRECORD of plot style tables.
@@ -1108,9 +1110,12 @@ pub(crate) fn plot_styles_key(n: usize) -> String {
 }
 
 /// The text chunks of each XRECORD that holds the drawing's plot style tables, in order (none
-/// when the drawing keeps none). Each record is no longer than the [`MAX_PAYLOAD`] the reader
-/// accepts, so the tables go on in a further record rather than being refused together. A table
-/// that alone would not fit (none does within the caps of a sanitized table) is left out.
+/// when the drawing keeps none): the tables without exact RGB entries, then those with them and
+/// any later table of the same name as one of those. Each record is no longer than the
+/// [`MAX_PAYLOAD`] the reader accepts, so the tables go on in a further record rather than being
+/// refused together. A table that alone would not fit (none does within the caps of a sanitized
+/// table) is left out. Only the first [`MAX_PLOT_STYLE_TABLES`] tables are written, as many as
+/// are read back.
 pub(crate) fn plot_style_records(tables: &[PlotStyleTable]) -> Vec<Vec<String>> {
     plot_style_records_within(tables, MAX_PAYLOAD)
 }
@@ -1119,9 +1124,24 @@ fn plot_style_records_within(tables: &[PlotStyleTable], budget: usize) -> Vec<Ve
     // `{"version":2,"tables":[` and `]}`, with room to spare.
     const FRAME: usize = 40;
     let room = budget.saturating_sub(FRAME);
-    let mut groups: Vec<Vec<&PlotStyleTable>> = Vec::new();
+    // Of two tables with one name the first is used, so one named like an earlier table with exact
+    // entries stays after it, in a version 2 record. The app makes no such pair; a file can hold it.
+    let mut exact = std::collections::HashSet::new();
+    let mut ordered: Vec<(u32, &PlotStyleTable)> = Vec::with_capacity(tables.len());
+    // The reader keeps this many, so they are chosen before the order changes.
+    for table in tables.iter().take(MAX_PLOT_STYLE_TABLES) {
+        let name = table.name.to_ascii_uppercase();
+        if table.has_rgb_entries() || exact.contains(&name) {
+            exact.insert(name);
+            ordered.push((PLOT_STYLES_VERSION_RGB, table));
+        } else {
+            ordered.push((1, table));
+        }
+    }
+    ordered.sort_by_key(|(version, _)| *version);
+    let mut groups: Vec<(u32, Vec<&PlotStyleTable>)> = Vec::new();
     let mut size = 0usize;
-    for table in tables {
+    for (version, table) in ordered {
         let Ok(json) = serde_json::to_string(table) else { continue };
         // As the reader sees it, with its separating comma.
         let cost = json_chunks(&json).iter().map(String::len).sum::<usize>() + 1;
@@ -1129,18 +1149,21 @@ fn plot_style_records_within(tables: &[PlotStyleTable], budget: usize) -> Vec<Ve
             continue;
         }
         match groups.last_mut() {
-            Some(group) if group.len() < MAX_PLOT_STYLE_TABLES && size + cost <= room => {
+            Some((v, group)) if *v == version && size + cost <= room => {
                 group.push(table);
                 size += cost;
             }
             _ => {
-                groups.push(vec![table]);
+                groups.push((version, vec![table]));
                 size = cost;
             }
         }
     }
-    let version = if groups.len() > 1 || tables.iter().any(PlotStyleTable::has_rgb_entries) { PLOT_STYLES_VERSION_RGB } else { 1 };
-    groups.iter().filter_map(|group| serde_json::to_string(&PlotStylesOut { version, tables: group }).ok()).map(|json| json_chunks(&json)).collect()
+    groups
+        .iter()
+        .filter_map(|(version, group)| serde_json::to_string(&PlotStylesOut { version: *version, tables: group }).ok())
+        .map(|json| json_chunks(&json))
+        .collect()
 }
 
 /// Parse the plot style tables XRECORD text (tables sanitized); `None` when it is not a
@@ -1564,6 +1587,19 @@ mod tests {
         move |key| (1..=records.len()).find(|n| plot_styles_key(*n) == key).map(|n| records[n - 1].concat())
     }
 
+    /// What a build that knows neither version 2 nor the further records reads: the first record,
+    /// when it is version 1.
+    fn read_by_version_1(records: &[Vec<String>]) -> Option<Vec<PlotStyleTable>> {
+        let p: PlotStylesPayload = serde_json::from_str(&records.first()?.concat()).ok()?;
+        (p.version == 1).then_some(p.tables)
+    }
+
+    fn exact(name: &str) -> PlotStyleTable {
+        let mut table = PlotStyleTable::color_dependent(name, "", |_| None);
+        table.styles.push(PlotStyle { name: "#3478B6".into(), ..PlotStyle::default() });
+        table
+    }
+
     #[test]
     fn tables_are_marked_for_the_readers_that_know_them() {
         let mut indexed = PlotStyleTable::builtin(cadcraft_doc::MONOCHROME_CTB).unwrap();
@@ -1577,6 +1613,37 @@ mod tests {
     }
 
     #[test]
+    fn a_table_with_exact_colours_does_not_hide_the_others_from_a_version_1_reader() {
+        let (a, b) = (named("a.stb"), named("b.stb"));
+        let records = plot_style_records(&[a.clone(), exact("x.ctb"), b.clone(), exact("y.ctb")]);
+        assert_eq!(read_by_version_1(&records), Some(vec![a.clone(), b.clone()]));
+        // Ours reads them all, the exact ones last, and saves them the same way again.
+        let read = read_plot_style_records(text_of(&records)).unwrap();
+        assert_eq!(read, [a, b, exact("x.ctb"), exact("y.ctb")]);
+        assert_eq!(plot_style_records(&read), records);
+    }
+
+    #[test]
+    fn the_first_tables_up_to_the_readers_limit_are_the_ones_kept() {
+        let mut tables = vec![exact("x.ctb")];
+        tables.extend((0..MAX_PLOT_STYLE_TABLES).map(|i| named(&format!("t{i}.stb"))));
+        let records = plot_style_records(&tables);
+        let read = read_plot_style_records(text_of(&records)).unwrap();
+        // The exact one is written last, but it is among the first 1,000 of the drawing.
+        assert_eq!(read.len(), MAX_PLOT_STYLE_TABLES);
+        assert_eq!(read.last(), Some(&tables[0]));
+        assert_eq!(read[..MAX_PLOT_STYLE_TABLES - 1], tables[1..MAX_PLOT_STYLE_TABLES]);
+        assert_eq!(plot_style_records(&read), records);
+    }
+
+    #[test]
+    fn a_version_2_record_with_both_kinds_of_table_still_reads() {
+        let tables = [exact("x.ctb"), named("a.stb")];
+        let text = serde_json::json!({"version": 2, "tables": tables}).to_string();
+        assert_eq!(read_plot_style_records(text_of(&[vec![text]])).unwrap(), tables);
+    }
+
+    #[test]
     fn tables_over_a_records_budget_go_on_in_the_next_record() {
         let tables: Vec<_> = (0..6).map(|i| named(&format!("t{i}.stb"))).collect();
         let one = serde_json::to_string(&tables[0]).unwrap().len();
@@ -1587,9 +1654,10 @@ mod tests {
         for record in &records {
             let text = record.concat();
             assert!(text.len() <= budget, "{} > {budget}", text.len());
-            assert!(text.starts_with("{\"version\":2,"), "a record that continues is for readers that know it");
         }
         assert_eq!(read_plot_style_records(text_of(&records)).unwrap(), tables);
+        // A build that reads only the first record keeps the tables in it.
+        assert_eq!(read_by_version_1(&records).unwrap(), tables[..2]);
         // A table that alone is over the budget is left out; the others are kept.
         let kept = plot_style_records_within(&tables[..1], one / 2);
         assert!(kept.is_empty());
