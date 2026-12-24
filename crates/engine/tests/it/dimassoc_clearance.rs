@@ -221,3 +221,176 @@ fn unequal_shifts_or_a_reversed_span_do_not_carry_the_dimension_line() {
         }
     }
 }
+
+/// The stored measurement and automatic text point, which queries report, follow every edit at
+/// once, not only after a save and reopen (#4379).
+#[test]
+fn queries_report_the_measurement_right_after_an_edit() {
+    let window = json!([[90, -5], [110, 20]]);
+    // Whether the dimension is attached, the edit, and the expected length.
+    // In the first case only the line is edited, and the dimension follows it.
+    for (mode, command, on_dimension, expected) in [
+        (2, "scale", false, 200.0),
+        (2, "scale", true, 200.0),
+        (2, "stretch", true, 140.0),
+        (1, "scale", true, 200.0),
+        (1, "stretch", true, 140.0),
+        (1, "grip.move", true, 140.0),
+    ] {
+        let what = format!("DIMASSOC {mode}, {command}, dimension edited: {on_dimension}");
+        let mut s = Session::new();
+        s.execute("setvar", &json!({"name":"DIMASSOC", "value":mode})).unwrap();
+        let line = s.execute("line", &json!({"points":[[0,0],[100,0]]})).unwrap();
+        let l = Handle::parse_hex(line["handles"][0].as_str().unwrap()).unwrap();
+        let h = handle(&s.execute("dimlinear", &json!({"p1":[0,0], "p2":[100,0], "at":[50,15]})).unwrap());
+        let params = match command {
+            "scale" if on_dimension => json!({"handles":[l.hex(), h.hex()], "base":[0,0], "factor":2}),
+            "scale" => json!({"handles":[l.hex()], "base":[0,0], "factor":2}),
+            "stretch" => json!({"window":window, "delta":[40,0]}),
+            _ => json!({"handle":h.hex(), "index":1, "to":[140,0]}),
+        };
+        let verify = |s: &Session, length: f64| {
+            let d = dim(s, h);
+            assert!((d.p14.x - length).abs() < 1e-9, "{what}: p14 {:?}", d.p14);
+            assert!((d.measurement - length).abs() < 1e-9, "{what}: measurement {}", d.measurement);
+            assert!((d.text_mid.x - length / 2.0).abs() < 1e-9, "{what}: text {:?}", d.text_mid);
+        };
+        verify(&s, 100.0);
+        s.execute(command, &params).unwrap();
+        verify(&s, expected);
+        s.execute("undo", &json!({})).unwrap();
+        verify(&s, 100.0);
+        s.execute("redo", &json!({})).unwrap();
+        verify(&s, expected);
+    }
+}
+
+/// A dimension copied by SCALE reports its own length, attached or not; the original keeps its.
+#[test]
+fn a_scaled_copy_reports_its_own_measurement() {
+    for mode in [1, 2] {
+        let mut s = Session::new();
+        s.execute("setvar", &json!({"name":"DIMASSOC", "value":mode})).unwrap();
+        s.execute("line", &json!({"points":[[0,0],[100,0]]})).unwrap();
+        let h = handle(&s.execute("dimlinear", &json!({"p1":[0,0], "p2":[100,0], "at":[50,15]})).unwrap());
+        let r = s.execute("scale", &json!({"handles":[h.hex()], "base":[0,0], "factor":2, "copy":true})).unwrap();
+        let copy = Handle::parse_hex(r["handles"][0].as_str().unwrap()).unwrap();
+        for (h, length) in [(h, 100.0), (copy, 200.0)] {
+            let d = dim(&s, h);
+            assert!((d.measurement - length).abs() < 1e-9, "DIMASSOC {mode}: measurement {}, not {length}", d.measurement);
+            assert!((d.text_mid.x - length / 2.0).abs() < 1e-9, "DIMASSOC {mode}: text {:?}", d.text_mid);
+        }
+    }
+}
+
+/// Every dimension of `s` reports the measurement it has once saved and reopened; the last one's.
+fn measured_as_saved(s: &Session, what: &str) -> f64 {
+    let d = s.doc().unwrap();
+    let back = cadcraft_io::read_dxf(cadcraft_io::write_dxf(d).as_bytes()).unwrap();
+    let mut last = 0.0;
+    for e in d.model.iter().chain(d.layouts.iter().flat_map(|l| l.entities.iter())) {
+        let EntityKind::Dimension(now) = &e.kind else { continue };
+        let EntityKind::Dimension(saved) = &back.entity(e.handle).unwrap().kind else { panic!("expected a dimension") };
+        assert!((now.measurement - saved.measurement).abs() < 1e-9, "{what}: {}, but {} once reopened", now.measurement, saved.measurement);
+        last = now.measurement;
+    }
+    last
+}
+
+/// The stored measurement has DIMLFAC in it, as the file has, when the dimension is made and after
+/// each edit, in the session that made it and in one that read it. A negative factor applies in
+/// paper space only, and none applies to an angle.
+#[test]
+fn the_measurement_has_dimlfac_applied_as_in_the_file() {
+    for (paper, factor, applied) in [(false, 0.001, 0.001), (false, -0.001, 1.0), (true, -0.001, 0.001)] {
+        for (reopened, edit) in [false, true].into_iter().flat_map(|r| (0..5).map(move |e| (r, e))) {
+            let what = format!("paper {paper}, DIMLFAC {factor}, reopened {reopened}, edit {edit}");
+            let mut s = Session::new();
+            let show = |s: &mut Session| {
+                if paper {
+                    s.execute("layout.set", &json!({"name":"Layout1"})).unwrap();
+                }
+            };
+            show(&mut s);
+            s.execute("setvar", &json!({"name":"DIMLFAC", "value":factor})).unwrap();
+            let mut line = |a: [i32; 2], b: [i32; 2]| s.execute("line", &json!({"points":[a, b]})).unwrap()["handles"][0].clone();
+            let (level, upright, l) = (line([1000, 0], [1020, 0]), line([1000, 0], [1000, 20]), line([0, 0], [100, 0]));
+            s.execute("dimangular", &json!({"lines":[level, upright], "at":[1010, 10]})).unwrap();
+            let h = handle(&s.execute("dimlinear", &json!({"p1":[0,0], "p2":[100,0], "at":[50,15]})).unwrap()).hex();
+            assert!((measured_as_saved(&s, &what) - 100.0 * applied).abs() < 1e-9, "{what}: as made");
+            if reopened {
+                let text = cadcraft_io::write_dxf(s.doc().unwrap());
+                s.open_drawing(cadcraft_io::read_dxf(text.as_bytes()).unwrap(), "reopened", None);
+                show(&mut s);
+            }
+            let (command, params, length) = match edit {
+                0 => ("scale", json!({"handles":[l], "base":[0,0], "factor":2}), 200.0),
+                1 => ("scale", json!({"handles":[l, h], "base":[0,0], "factor":2}), 200.0),
+                2 => ("scale", json!({"handles":[h], "base":[0,0], "factor":2, "copy":true}), 200.0),
+                3 => ("scale", json!({"handles":[l, h], "base":[0,0], "x":2, "y":2}), 200.0),
+                _ => ("stretch", json!({"window":[[90,-5],[110,20]], "delta":[40,0]}), 140.0),
+            };
+            s.execute(command, &params).unwrap();
+            assert!((measured_as_saved(&s, &what) - length * applied).abs() < 1e-9, "{what}: after {command}");
+        }
+    }
+}
+
+/// A STRETCH ended at the prompt leaves no dimension whose measurement overflowed once DIMLFAC is
+/// applied: it is refused as the programmatic command is, and the drawing stays as it was.
+#[test]
+fn an_interactive_stretch_refuses_a_measurement_that_overflows_dimlfac() {
+    let mut s = Session::new();
+    s.execute("line", &json!({"points":[[0,0],[100,0]]})).unwrap();
+    // 100 long is still finite with this factor, 140 long is not.
+    s.execute("setvar", &json!({"name":"DIMLFAC", "value":1.5e306})).unwrap();
+    let h = handle(&s.execute("dimlinear", &json!({"p1":[0,0], "p2":[100,0], "at":[50,15]})).unwrap());
+    let before = dim(&s, h).clone();
+    assert!(before.measurement.is_finite() && before.measurement > 1e308, "measurement {}", before.measurement);
+    s.start("stretch").unwrap();
+    for (x, y) in [(110.0, 20.0), (90.0, -5.0)] {
+        s.input(cadcraft_engine::Input::Point(Vec2::new(x, y))).unwrap();
+    }
+    s.input(cadcraft_engine::Input::Enter).unwrap();
+    for (x, y) in [(0.0, 0.0), (40.0, 0.0)] {
+        s.input(cadcraft_engine::Input::Point(Vec2::new(x, y))).unwrap();
+    }
+    let after = dim(&s, h);
+    assert!(after.measurement.is_finite(), "measurement {}", after.measurement);
+    assert_eq!(after.p14, before.p14, "the refused stretch left the dimension as it was");
+}
+
+/// A dimension whose measurement would overflow once DIMLFAC is applied is refused before it is
+/// added: the drawing and the dimension DIMCONTINUE goes on from stay as they were.
+#[test]
+fn a_dimension_that_overflows_dimlfac_is_refused_and_continue_still_has_its_anchor() {
+    let mut s = Session::new();
+    s.execute("setvar", &json!({"name":"DIMLFAC", "value":1.5e306})).unwrap();
+    let first = handle(&s.execute("dimlinear", &json!({"p1":[0,0], "p2":[100,0], "at":[50,15]})).unwrap());
+    let count = s.doc().unwrap().model.iter().count();
+    assert!(s.execute("dimlinear", &json!({"p1":[0,0], "p2":[140,0], "at":[70,15]})).is_err());
+    assert_eq!(s.doc().unwrap().model.iter().count(), count);
+    assert_eq!(s.last_dim, Some(first));
+    let r = s.execute("dimcontinue", &json!({"points":[[120,0]]})).unwrap();
+    assert_eq!(r["handles"].as_array().unwrap().len(), 1);
+}
+
+/// A STRETCH refused for its overflowing measurement keeps an edit a program made while it waited.
+#[test]
+fn a_refused_interactive_stretch_keeps_an_edit_made_meanwhile() {
+    let mut s = Session::new();
+    s.execute("line", &json!({"points":[[0,0],[100,0]]})).unwrap();
+    s.execute("setvar", &json!({"name":"DIMLFAC", "value":1.5e306})).unwrap();
+    let h = handle(&s.execute("dimlinear", &json!({"p1":[0,0], "p2":[100,0], "at":[50,15]})).unwrap());
+    let before = dim(&s, h).clone();
+    s.start("stretch").unwrap();
+    for (x, y) in [(110.0, 20.0), (90.0, -5.0)] {
+        s.input(cadcraft_engine::Input::Point(Vec2::new(x, y))).unwrap();
+    }
+    s.input(cadcraft_engine::Input::Enter).unwrap();
+    s.input(cadcraft_engine::Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+    s.execute("layer.new", &json!({"name": "Meanwhile"})).unwrap();
+    s.input(cadcraft_engine::Input::Point(Vec2::new(40.0, 0.0))).unwrap();
+    assert_eq!(dim(&s, h).p14, before.p14, "the refused stretch left the dimension as it was");
+    assert!(s.doc().unwrap().layer("Meanwhile").is_some(), "the layer made meanwhile is still there");
+}
