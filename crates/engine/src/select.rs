@@ -1189,6 +1189,7 @@ fn reference_text_outlines<'a>(
             definitions.entry(cadcraft_doc::TagKey(&definition.tag)).or_insert(&part.common);
         }
     }
+    let mut attributes: Vec<Vec<Vec2>> = Vec::new();
     for a in &ins.attribs {
         if !work.take() {
             return;
@@ -1209,10 +1210,14 @@ fn reference_text_outlines<'a>(
             && d.layer(layer).is_none_or(cadcraft_doc::Layer::visible)
             && !view.frozen().iter().any(|name| name.eq_ignore_ascii_case(layer));
         if let Some(o) = shown.then(|| attribute_box(d, a)).flatten() {
-            work.out.push(o.into_iter().map(|q| to.apply(q)).collect());
+            work.out.push(o.iter().map(|q| to.apply(*q)).collect());
+            attributes.push(o);
         }
     }
-    let Some(blk) = block else { return };
+    let Some(blk) = block else {
+        attribute_copies(ins, &attributes, to, work);
+        return;
+    };
     // The shown text of the block, in block coordinates: its own TEXT and MTEXT, a constant
     // attribute definition's value unless the reference carries an attribute of that tag (then
     // that attribute is drawn instead, as the renderer does), and the nested references.
@@ -1282,6 +1287,26 @@ fn reference_text_outlines<'a>(
                 }
                 reference_text_outlines(d, nested, m, (inner, layer), depth + 1, view, work);
             }
+        }
+    }
+    // Last, so the attributes of a large array take no work from the block's own content.
+    attribute_copies(ins, &attributes, to, work);
+}
+
+/// The attribute boxes at the further copies of an array, which show the attributes too, also
+/// when the block is missing.
+fn attribute_copies(ins: &cadcraft_doc::Insert, boxes: &[Vec<Vec2>], to: cadcraft_geom::Mat3, work: &mut BlockTextWork) {
+    if boxes.is_empty() {
+        return;
+    }
+    let (rows, cols) = ins.array_size();
+    for (row, col) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))).skip(1) {
+        let off = ins.copy_offset(row, col);
+        for o in boxes {
+            if !work.take() {
+                return;
+            }
+            work.out.push(o.iter().map(|q| to.apply(*q + off)).collect());
         }
     }
 }
