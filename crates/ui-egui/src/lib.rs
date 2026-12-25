@@ -64,6 +64,7 @@ pub mod gpu;
 pub mod grip_dyn;
 pub mod i18n;
 pub mod icons;
+pub mod imagedlg;
 pub mod keys;
 pub mod layers;
 pub mod layout_mode;
@@ -469,6 +470,10 @@ pub struct CadApp {
     rename_dlg: Option<renamedlg::State>,
     /// The Array dialog while open or picking ([`arraydlg`]).
     pub array_dlg: Option<arraydlg::ArrayDlgState>,
+    /// The Adjust Image window was asked for and its command still runs ([`imagedlg`]).
+    pub image_dlg: bool,
+    /// Which command (`Session::last_command_number`) last asked for that window.
+    pub image_dlg_started: Option<u64>,
     /// The Edit Attributes dialog ([`attedit`]).
     pub attedit: attedit::State,
     /// The Edit Block Definition dialog ([`bedit`]).
@@ -595,6 +600,8 @@ impl CadApp {
             hatch_dlg: None,
             rename_dlg: None,
             array_dlg: None,
+            image_dlg: false,
+            image_dlg_started: None,
             attedit: attedit::State::default(),
             bedit: bedit::State::default(),
             wblock: wblock::State::default(),
@@ -799,20 +806,25 @@ impl CadApp {
 
     /// Start a command as if typed (interactive when it has prompts).
     pub fn start(&mut self, name: &str) {
+        self.start_or_error(name);
+    }
+
+    /// [`CadApp::start`], also returning the error echoed when the command is refused.
+    fn start_or_error(&mut self, name: &str) -> Option<String> {
         if clipboard::defer(self, name, None) {
-            return;
+            return None;
         }
         // Starting another command drops a paste still waiting for the clipboard.
         if !self.paste.running {
             self.paste.cancel();
         }
         if menus::run_ui_command(self, name, &Value::Null).is_some() {
-            return;
+            return None;
         }
         self.sync_bars();
-        if let Err(e) = self.session.start(name) {
-            self.session.echo(e.to_string());
-        }
+        let error = self.session.start(name).err()?.to_string();
+        self.session.echo(error.clone());
+        Some(error)
     }
 
     /// Submit a line of command-line text. A refused line is echoed to the history; the error is
@@ -826,16 +838,18 @@ impl CadApp {
     /// the highlighted AutoComplete suggestion.
     pub fn cmdline_or(&mut self, text: &str, fallback: Option<&str>) -> Option<String> {
         self.sync_bars();
+        // An Adjust Image window whose command has ended goes before this line can start another
+        // one (Esc and `-IMAGEADJUST` arriving in the same frame): the new command has no window.
+        imagedlg::resume(self);
         // Repeating the last command (empty line + Enter, or Space, which trims to empty) opens the
-        // window of a command that has one (ARRAYRECT, ARRAYPOLAR); every other empty submit keeps
+        // window of a command that has one (ARRAYRECT, ARRAYPOLAR, IMAGEADJUST); every other empty submit keeps
         // the engine's Enter repeat, so the Paste Table payload restore is untouched.
         if text.trim().is_empty()
             && !self.session.prompting()
             && let Some(name) = self.session.last_command.clone()
-            && arraydlg::owns_repeat(&name)
+            && (arraydlg::owns_repeat(&name) || (name == "imageadjust" && imagedlg::owns_repeat(self)))
         {
-            self.start(&name);
-            return None;
+            return self.start_or_error(&name);
         }
         if !self.session.prompting() {
             let first = text.split_whitespace().next().unwrap_or("");
@@ -1379,6 +1393,7 @@ impl CadApp {
         managers::plot_window_resume(self, ctx);
         managers::textstyle::forget_draft_of_other_drawing(self, ctx);
         hatchdlg::resume(self);
+        imagedlg::resume(self);
         wblock::resume(self);
         // What follows is frame work, once per layout frame or hidden tick.
         if ctx.current_pass_index() != 0 {
