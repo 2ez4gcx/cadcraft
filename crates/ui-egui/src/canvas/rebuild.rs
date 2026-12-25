@@ -21,6 +21,8 @@ use cadcraft_doc::{Drawing, Space};
 use cadcraft_geom::{Bounds2, Vec2};
 use cadcraft_render::{DisplayList, Kind, Options};
 
+use crate::gpu::Weights;
+
 /// What a build needs: the drawing (shared, never copied), the space and the options.
 pub(super) struct Request {
     pub doc: Arc<Drawing>,
@@ -37,7 +39,7 @@ pub(super) struct MeshRequest {
     pub view_height: f64,
     pub model_bg: Rgb,
     pub paper_bg: Rgb,
-    pub lwdisplay: bool,
+    pub weights: Weights,
     /// Create the GPU buffers on the worker too, so the frame that swaps the list in only swaps
     /// buffers (`None`: the paint callback uploads them).
     pub device: Option<egui_wgpu::wgpu::Device>,
@@ -54,7 +56,7 @@ pub(super) struct BuiltMesh {
     pub data: crate::gpu::MeshData,
     pub origin: Vec2,
     pub bg: Rgb,
-    pub lwdisplay: bool,
+    pub weights: Weights,
     /// Indices of the infinite lines (drawn on the CPU in GPU mode).
     pub infinite: Vec<usize>,
     pub ms: f64,
@@ -98,12 +100,19 @@ impl Job {
     }
 }
 
-/// Build `req` on the calling thread; `None` once it has been cancelled (the partial list is
-/// thrown away, and no vertex data is made for it).
+/// Build `req` on the calling thread; `None` once it has been cancelled (the partial list and
+/// any vertex data made for it are thrown away).
 fn run(req: Request) -> Option<Built> {
+    run_until(req, Options::cancelled)
+}
+
+/// [`run`], asking `cancelled` whether the build has been cancelled: once the list is built (the
+/// list build itself watches `req.opts`), while it is converted to vertex data (see
+/// [`crate::gpu::build_mesh_until`]) and before any buffers are made from that.
+fn run_until(req: Request, mut cancelled: impl FnMut(&Options) -> bool) -> Option<Built> {
     let t0 = crate::now_ms();
     let list = cadcraft_render::build(&req.doc, &req.space, &req.opts);
-    if req.opts.cancelled() {
+    if cancelled(&req.opts) {
         return None;
     }
     let build_ms = crate::now_ms() - t0;
@@ -113,15 +122,16 @@ fn run(req: Request) -> Option<Built> {
             let t1 = crate::now_ms();
             let origin = crate::gpu::choose_origin(&list.bounds, m.view_center, m.view_height);
             let bg = if list.sheet.is_some() { m.paper_bg } else { m.model_bg };
-            let mut data = crate::gpu::build_mesh(&list, origin, bg, m.lwdisplay);
-            if req.opts.cancelled() {
+            // Cancelled while converting: no result at all, not a list without its mesh.
+            let mut data = crate::gpu::build_mesh_until(&list, origin, bg, m.weights, || cancelled(&req.opts))?;
+            if cancelled(&req.opts) {
                 return None;
             }
             if let Some(device) = &m.device {
                 data.upload_now(device);
             }
             let infinite = list.prims.iter().enumerate().filter(|(_, p)| matches!(p.kind, Kind::Infinite { .. })).map(|(i, _)| i).collect();
-            Some(BuiltMesh { data, origin, bg, lwdisplay: m.lwdisplay, infinite, ms: crate::now_ms() - t1 })
+            Some(BuiltMesh { data, origin, bg, weights: m.weights, infinite, ms: crate::now_ms() - t1 })
         }
     };
     Some(Built { list, build_ms, mesh })
@@ -187,7 +197,7 @@ mod tests {
                 view_height: 20.0,
                 model_bg: Rgb(0, 0, 0),
                 paper_bg: Rgb(255, 255, 255),
-                lwdisplay: false,
+                weights: Weights::Off,
                 device: None,
             }),
         };
@@ -212,6 +222,57 @@ mod tests {
         let opts = Options { cancel: Some(Arc::new(AtomicBool::new(true))), ..Default::default() };
         let req = Request { doc: Arc::new(Drawing::new_imperial()), space: Space::Model, opts, mesh: None };
         assert!(run(req).is_none());
+    }
+
+    #[test]
+    fn a_build_cancelled_while_its_mesh_is_made_returns_nothing() {
+        use cadcraft_geom::Vec3;
+        let mut d = Drawing::new_imperial();
+        let line = cadcraft_doc::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(10.0, 5.0, 0.0) };
+        let Ok(_) = d.add(&Space::Model, cadcraft_doc::Common::default(), cadcraft_doc::EntityKind::Line(line)) else { panic!("add") };
+        let doc = Arc::new(d);
+        let req = || Request {
+            doc: doc.clone(),
+            space: Space::Model,
+            opts: Options::default(),
+            mesh: Some(MeshRequest {
+                view_center: Vec2::ZERO,
+                view_height: 20.0,
+                model_bg: Rgb(0, 0, 0),
+                paper_bg: Rgb(255, 255, 255),
+                weights: Weights::Off,
+                device: None,
+            }),
+        };
+        let list = cadcraft_render::build(&doc, &Space::Model, &Options::default());
+        let mut converting = 0;
+        let Some(_) = crate::gpu::build_mesh_until(&list, Vec2::ZERO, Rgb(0, 0, 0), Weights::Off, || {
+            converting += 1;
+            false
+        }) else {
+            panic!("never cancelled")
+        };
+        // Not cancelled: asked once the list is built, as often as converting it asks, and once
+        // more before the buffers would be made.
+        let mut checks = 0;
+        let Some(built) = run_until(req(), |_| {
+            checks += 1;
+            false
+        }) else {
+            panic!("never cancelled")
+        };
+        assert!(built.mesh.is_some_and(|m| m.data.line_vertices() >= 2));
+        assert_eq!(checks, 1 + converting + 1);
+        // Cancelled at any of them: nothing, and it is not asked again.
+        for when in 1..=checks {
+            let mut asked = 0;
+            let cancelled = run_until(req(), |_| {
+                asked += 1;
+                asked == when
+            });
+            assert!(cancelled.is_none(), "cancelled at check {when}");
+            assert_eq!(asked, when);
+        }
     }
 
     #[test]
