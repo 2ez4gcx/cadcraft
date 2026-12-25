@@ -207,6 +207,25 @@ impl Session {
             self.echo(format!("Command: {}", spec.id.to_ascii_uppercase()));
             return self.input(Input::Keyword("Undo".into()));
         }
+        // Capture the active drawing before any cancellation or deferred-answer settling in the
+        // barrier check, so a history start cannot act on another drawing if a LISP `*error*`
+        // handler switches drawings during cancellation.
+        let history_target = (!nested && matches!(spec.id, "u" | "undo" | "redo" | "mredo")).then(|| self.try_state().map(|st| st.uid)).flatten();
+        // Check REFCLOSE Save barriers before cancelling the waiting command, so a refused U or
+        // UNDO leaves it (and any paused LISP routine) intact rather than refusing after cancel.
+        if !nested
+            && matches!(spec.id, "u" | "undo")
+            && self.running.is_some()
+            && self.try_state().is_some_and(|st| st.undo_ctl.control != crate::undoctl::Control::None)
+        {
+            let refused = self.undo_barrier_before_cancel()?;
+            if let Some(target) = history_target {
+                self.require_history_target(target, spec.id)?;
+            }
+            if let Some(why) = refused {
+                return Err(EngineError::Other(why));
+            }
+        }
         if !nested {
             // The command this one replaces is cancelled first: its cancellation can run a paused
             // LISP routine's `*error*` handler, and a handler that starts a command records that
@@ -218,6 +237,9 @@ impl Session {
                 let expects = self.paste_expects.take();
                 self.cancel();
                 self.paste_expects = expects;
+            }
+            if let Some(target) = history_target {
+                self.require_history_target(target, spec.id)?;
             }
             self.commands_started = self.commands_started.wrapping_add(1);
             self.command_origin = origin;
@@ -725,8 +747,13 @@ impl Session {
         if let Some(st) = self.docs.iter_mut().find(|d| d.uid == run.doc_uid)
             && !Arc::ptr_eq(&run.before, &st.doc)
         {
-            st.push_undo(Snapshot { label: label.to_string(), doc: run.before, selection: run.selection_before });
-            st.revision += 1;
+            let dup = st.undo.last().is_some_and(|last| Arc::ptr_eq(&last.doc, &run.before) && last.selection == run.selection_before);
+            if dup {
+                st.redo.clear();
+            } else {
+                st.push_undo(Snapshot { label: label.to_string(), doc: run.before, selection: run.selection_before });
+                st.revision += 1;
+            }
         }
         // The routine's own undo step starts after the command it was started in.
         if host {

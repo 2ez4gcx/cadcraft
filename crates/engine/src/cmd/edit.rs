@@ -70,18 +70,6 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// A programmatic undo/redo (`engine.execute`, MCP, control channel, scripts) first ends a running
-/// command the way Esc does, exactly as `Session::start` does for Cmd+Z, the menu or the command
-/// line. Otherwise it would swap the drawing under the command and pop the previous command's step.
-/// As there, the value of an expression the frames are working out answers its prompt first: the
-/// command it ends is the step to take back.
-fn end_running_command(s: &mut Session) {
-    s.lisp_settle_answer();
-    if s.running.is_some() {
-        s.cancel();
-    }
-}
-
 /// The UNDO options of the JSON form (`mode`) and the command line (keywords).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UndoMode {
@@ -126,21 +114,52 @@ fn undo_off() -> EngineError {
     EngineError::Other("Undo is turned off (UNDO Control None); UNDO Control All turns it on.".into())
 }
 
+fn check_undo_control(control: Control, mode: UndoMode) -> Result<()> {
+    if control != Control::All && !matches!(mode, UndoMode::Count | UndoMode::Control | UndoMode::Auto) {
+        return Err(EngineError::Other(format!("UNDO {mode:?} needs UNDO Control All.")));
+    }
+    if mode == UndoMode::Count && control == Control::None {
+        return Err(undo_off());
+    }
+    Ok(())
+}
+
 fn run_undo(s: &mut Session, p: &Value) -> Result<Value> {
-    end_running_command(s);
+    let target = s.state()?.uid;
+    s.lisp_settle_answer();
+    s.require_history_target(target, "undo")?;
     let mode = match p.get("mode") {
         None | Some(Value::Null) => UndoMode::Count,
         Some(v) => v.as_str().and_then(undo_mode).ok_or_else(|| bad("undo", "mode: count, mark, back, begin, end, auto or control"))?,
     };
-    let control = s.state()?.undo_ctl.control;
-    if control != Control::All && !matches!(mode, UndoMode::Count | UndoMode::Control | UndoMode::Auto) {
-        return Err(EngineError::Other(format!("UNDO {mode:?} needs UNDO Control All.")));
+    check_undo_control(s.state()?.undo_ctl.control, mode)?;
+    if mode == UndoMode::Count {
+        if let Some(why) = s.undo_barrier_before_cancel()? {
+            return Err(EngineError::Other(why));
+        }
+    } else if mode == UndoMode::Back {
+        let st = s.state()?;
+        let has_mark = st.undo_marks() > 0;
+        let confirm = on_param(p, "confirm").unwrap_or(true);
+        let at_mark = has_mark && st.undo_ctl.marks.iter().copied().rfind(|m| *m <= st.undo.len()) == Some(st.undo.len());
+        // UNDO Back always ends a running command (and can abort a paused LISP routine with
+        // `*error*` side effects) before deciding what to undo, so guard that cancellation even
+        // when there is nothing to roll back. At a mark with no running command (a LISP routine
+        // waiting by itself is not cancelled) nothing is undone or cancelled: no need to refuse.
+        let may_cancel = s.running.is_some() || s.suspended.is_some();
+        let will_undo = !at_mark && (has_mark || confirm);
+        if (may_cancel || will_undo)
+            && let Some(why) = s.undo_barrier_before_cancel()?
+        {
+            return Err(EngineError::Other(why));
+        }
     }
+    s.end_running_command()?;
+    s.require_history_target(target, "undo")?;
+    // Re-read UNDO Control after cancellation because a LISP `*error*` handler may have changed it.
+    check_undo_control(s.state()?.undo_ctl.control, mode)?;
     match mode {
         UndoMode::Count => {
-            if control == Control::None {
-                return Err(undo_off());
-            }
             let n = p.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1000);
             // Undoing inside a BEgin group ends it: the whole group is undone as one step.
             s.state_mut()?.end_undo_group();
@@ -385,7 +404,9 @@ impl Interactive for UndoM {
 
 /// Redo up to `n` undone steps.
 fn redo_steps(s: &mut Session, n: u64) -> Result<Value> {
-    end_running_command(s);
+    let target = s.state()?.uid;
+    s.end_running_command()?;
+    s.require_history_target(target, "redo")?;
     let mut labels = Vec::new();
     for _ in 0..n {
         match s.redo()? {
