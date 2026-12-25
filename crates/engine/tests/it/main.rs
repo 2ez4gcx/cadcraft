@@ -179,6 +179,7 @@ mod mline;
 mod mocoro;
 mod modify_curves;
 mod move_copy_deferred_base;
+mod move_copy_z;
 mod mtext_box_holds_ink;
 mod mtext_columns;
 mod mtext_options;
