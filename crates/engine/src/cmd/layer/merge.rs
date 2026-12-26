@@ -13,7 +13,7 @@ use super::super::{bad, find_command, str_param};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
 /// Layers whose names carry `|` belong to an attached xref and are managed by it.
-fn xref_layer(name: &str) -> bool {
+pub(super) fn xref_layer(name: &str) -> bool {
     name.contains('|')
 }
 
@@ -54,7 +54,8 @@ fn source_refusal(d: &Drawing, name: &str, delete: bool) -> Option<String> {
 fn resolve_sources(d: &Drawing, cmd: &str, names: &[String], delete: bool) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for n in names {
-        let l = d.layer(n.trim()).ok_or_else(|| bad(cmd, format!("no layer `{}`", n.trim())))?;
+        // Prefer the exact table name; typed names have historically allowed surrounding spaces.
+        let l = d.layer(n).or_else(|| d.layer(n.trim())).ok_or_else(|| bad(cmd, format!("no layer `{n}`")))?;
         if let Some(why) = source_refusal(d, &l.name, delete) {
             return Err(bad(cmd, why));
         }
@@ -78,11 +79,16 @@ fn for_each_store(d: &mut Drawing, set: &HashSet<String>, mut f: impl FnMut(&mut
     }
     for block in d.blocks.values_mut() {
         // Copy-on-write: only definitions that use the layers are touched.
-        if block.xref_path.is_none() && on_layers(&block.entities, set).next().is_some() {
+        if block.xref_path.is_none() && block.entities.iter().any(|e| references_layer(e, set)) {
             n += f(&mut std::sync::Arc::make_mut(block).entities);
         }
     }
     n
+}
+
+fn references_layer(e: &cadcraft_doc::Entity, set: &HashSet<String>) -> bool {
+    set.contains(&e.common.layer.to_ascii_lowercase())
+        || super::super::blocks::object_attribs(e).iter().any(|a| a.props.layer.as_ref().is_some_and(|l| set.contains(&l.to_ascii_lowercase())))
 }
 
 fn on_layers<'a>(store: &'a EntityStore, set: &'a HashSet<String>) -> impl Iterator<Item = Handle> + 'a {
@@ -115,6 +121,39 @@ pub(super) fn forget_in_viewports(d: &mut Drawing, set: &HashSet<String>) {
     }
 }
 
+/// Point every layout viewport's frozen list and colour overrides at a renamed layer.
+pub(super) fn rename_in_viewports(d: &mut Drawing, old: &str, new: &str) {
+    for layout in &mut d.layouts {
+        let hs: Vec<Handle> = layout
+            .entities
+            .iter()
+            .filter(|e| match &e.kind {
+                EntityKind::Viewport(v) => {
+                    v.frozen_layers.iter().any(|l| l.eq_ignore_ascii_case(old)) || v.layer_colors.iter().any(|(l, _)| l.eq_ignore_ascii_case(old))
+                }
+                _ => false,
+            })
+            .map(|e| e.handle)
+            .collect();
+        for h in hs {
+            layout.entities.modify(h, |e| {
+                if let EntityKind::Viewport(v) = &mut e.kind {
+                    for l in &mut v.frozen_layers {
+                        if l.eq_ignore_ascii_case(old) {
+                            *l = new.to_string();
+                        }
+                    }
+                    for (l, _) in &mut v.layer_colors {
+                        if l.eq_ignore_ascii_case(old) {
+                            *l = new.to_string();
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 fn lower_set(names: &[String]) -> HashSet<String> {
     names.iter().map(|n| n.to_ascii_lowercase()).collect()
 }
@@ -122,9 +161,22 @@ fn lower_set(names: &[String]) -> HashSet<String> {
 /// `laymrg {from: [names] | name, to}`: move every object on the `from` layers to `to`, then
 /// delete the `from` layers. Merging away the current layer makes the target current.
 pub(super) fn run_laymrg(s: &mut Session, p: &Value) -> Result<Value> {
-    let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad("laymrg", "`to` is required"))?;
+    let to = str_param(p, "to").ok_or_else(|| bad("laymrg", "`to` is required"))?;
     let d = s.doc()?;
-    let target = d.layer(to).ok_or_else(|| bad("laymrg", format!("no layer `{to}`")))?.name.clone();
+    // A layer merge changes every local definition and deletes table records. REFEDIT also
+    // holds snapshots of released objects which a merge cannot rewrite safely.
+    if d.refedit.is_some() {
+        return Err(bad("laymrg", "finish REFEDIT before merging layers"));
+    }
+    if s.state()?.block_edit.as_ref().is_some_and(|b| !b.current) {
+        return Err(bad("laymrg", "finish the Block Editor before merging layers"));
+    }
+    if let Some(a) = p.get("from").and_then(Value::as_array)
+        && (a.len() > 10_000 || a.iter().any(|n| !n.is_string()))
+    {
+        return Err(bad("laymrg", "`from` must contain at most 10000 layer names"));
+    }
+    let target = d.layer(to).or_else(|| d.layer(to.trim())).ok_or_else(|| bad("laymrg", format!("no layer `{to}`")))?.name.clone();
     if xref_layer(&target) {
         return Err(bad("laymrg", format!("cannot merge into xref-dependent layer \"{target}\"")));
     }
@@ -135,13 +187,33 @@ pub(super) fn run_laymrg(s: &mut Session, p: &Value) -> Result<Value> {
     let set = lower_set(&sources);
     let d = s.doc_mut()?;
     let moved = for_each_store(d, &set, |store| {
-        let hs: Vec<Handle> = on_layers(store, &set).collect();
+        let hs: Vec<Handle> = store.iter().filter(|e| references_layer(e, &set)).map(|e| e.handle).collect();
         for h in &hs {
-            store.modify(*h, |e| e.common.layer = target.clone());
+            store.modify(*h, |e| {
+                if set.contains(&e.common.layer.to_ascii_lowercase()) {
+                    e.common.layer.clone_from(&target);
+                }
+                let insert = match &mut e.kind {
+                    EntityKind::Insert(i) => Some(i),
+                    EntityKind::MLeader(m) => m.block.as_mut(),
+                    _ => None,
+                };
+                if let Some(i) = insert {
+                    for a in &mut i.attribs {
+                        if a.props.layer.as_ref().is_some_and(|l| set.contains(&l.to_ascii_lowercase())) {
+                            a.props.layer = Some(target.clone());
+                        }
+                    }
+                }
+            });
         }
         hs.len()
     });
     forget_in_viewports(d, &set);
+    // Proxy graphics drawn on a merged layer move to the target, as its objects do.
+    for source in &sources {
+        d.rename_proxy_layer(source, &target);
+    }
     d.layers.retain(|l| !set.contains(&l.name.to_ascii_lowercase()));
     let mut msg = format!("Merged {} into \"{target}\": {} moved.", quoted(&sources), plural(moved, "object"));
     if set.contains(&d.header.str("CLAYER", "0").to_ascii_lowercase()) {
@@ -169,6 +241,11 @@ pub(super) fn run_laydel(s: &mut Session, p: &Value) -> Result<Value> {
         hs.len()
     });
     forget_in_viewports(d, &set);
+    // A proxy isn't deleted for drawing on a deleted layer (its parts can't be); they fall back
+    // to layer 0, the proxy's own layer.
+    for source in &sources {
+        d.rename_proxy_layer(source, "0");
+    }
     d.layers.retain(|l| !set.contains(&l.name.to_ascii_lowercase()));
     s.set_selection(Vec::new());
     let msg = format!("Deleted {} and {}.", quoted(&sources), plural(erased, "object"));
@@ -218,7 +295,7 @@ impl LayerRemove {
     }
 
     fn add_source(&mut self, s: &mut Session, name: &str) {
-        let Ok(d) = s.doc() else { return };
+        let Some(d) = s.try_doc() else { return };
         let Some(l) = d.layer(name.trim()) else {
             s.echo(format!("Layer \"{}\" not found.", name.trim()));
             return;
@@ -235,7 +312,7 @@ impl LayerRemove {
     }
 
     fn set_target(&mut self, s: &mut Session, name: &str) {
-        let Ok(d) = s.doc() else { return };
+        let Some(d) = s.try_doc() else { return };
         let Some(l) = d.layer(name.trim()) else {
             s.echo(format!("Layer \"{}\" not found.", name.trim()));
             return;
@@ -302,9 +379,9 @@ impl Interactive for LayerRemove {
                 let kw: &[&str] = if self.sources.is_empty() { &["Name"] } else { &["Name", "Undo"] };
                 Prompt::new(msg, Accept::SELECT).kw(kw)
             }
-            Stage::SourceName => Prompt::new("Enter layer name", NAME),
+            Stage::SourceName => Prompt::new("Enter layer name", NAME).quoted_names(),
             Stage::Target => Prompt::new("Select object on target layer", Accept::SELECT).kw(&["Name"]),
-            Stage::TargetName => Prompt::new("Enter target layer name", NAME),
+            Stage::TargetName => Prompt::new("Enter target layer name", NAME).quoted_names(),
             // The question itself is echoed with the warning: "[Yes/No] <No>:" follows it.
             Stage::Confirm => Prompt::new("", KW).kw(&["Yes", "No"]).default("No"),
         }
