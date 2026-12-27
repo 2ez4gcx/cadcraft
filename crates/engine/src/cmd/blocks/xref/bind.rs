@@ -237,6 +237,11 @@ pub(crate) fn bind(d: &mut Drawing, key: &str, insert: bool) -> crate::Result<Ve
         format!("Layers bound into an existing layer: {}. Viewports keep each such layer's own freeze and color, not the xref's.", own.join(", "))
     });
     crate::cmd::layer::rename_in_states(d, &renamed_layers);
+    // An xref's layer merged into the host's is gone.
+    crate::cmd::layer::forget_in_copies(d, |l| {
+        let l = l.to_ascii_lowercase();
+        bound_layers.contains_key(&l) && !renamed_layers.contains_key(&l)
+    });
     let mut notes = crate::cmd::hatch::rename_traced_layers(d, &bound_layers);
     for l in d.layers.iter_mut().chain(d.layer_states.iter_mut().flat_map(|st| st.layers.iter_mut())) {
         if let Some(n) = get(Sym::Linetype, &l.linetype) {
