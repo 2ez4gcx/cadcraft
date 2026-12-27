@@ -734,6 +734,16 @@ pub(crate) fn rename_linetypes_in_copies(d: &mut cadcraft_doc::Drawing, renamed:
     }
 }
 
+/// Linetypes kept in the copies from which LAYERP and LAYUNISO restore layers.
+pub(crate) fn linetypes_in_copies(d: &cadcraft_doc::Drawing) -> impl Iterator<Item = String> + '_ {
+    [LAYERP, LAYISO]
+        .into_iter()
+        .filter_map(move |key| serde_json::from_str::<Vec<Layer>>(&d.header.str(key, "")).ok())
+        .flatten()
+        .filter(move |layer| d.layer(&layer.name).is_some())
+        .map(|layer| layer.linetype)
+}
+
 /// Put the saved layers back over the drawing's layers of the same name (without regard to case);
 /// saved layers the drawing no longer has are skipped, and the current layer is never frozen. Both
 /// lists can come from a file, so the drawing's layers are looked up in an index rather than

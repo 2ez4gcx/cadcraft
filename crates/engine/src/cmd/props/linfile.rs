@@ -1,6 +1,8 @@
 //! Linetypes from the user's own `.lin` files: LINETYPE `{load, file | text}` and the
 //! command-line -LINETYPE (`?`, `Load` from the built-in library or a file, `Set`).
 
+use std::sync::{Arc, Weak};
+
 use cadcraft_doc::library::files::parse_lin;
 use cadcraft_doc::{Drawing, Linetype};
 use serde_json::{Value, json};
@@ -49,8 +51,7 @@ fn read(text: &str, names: &str, out: &mut Loaded) -> Vec<Linetype> {
     keep
 }
 
-/// Put `lt` into `d`: added, or replacing the definition of the same name when `reload`.
-fn put(d: &mut Drawing, lt: Linetype, reload: bool, out: &mut Loaded) {
+fn warn_missing_style(d: &Drawing, lt: &Linetype, out: &mut Loaded) {
     for e in &lt.pattern {
         if let Some(st) = e.style.as_deref()
             && d.text_style(st).is_none()
@@ -59,6 +60,17 @@ fn put(d: &mut Drawing, lt: Linetype, reload: bool, out: &mut Loaded) {
             break;
         }
     }
+}
+
+/// Whether reloading a definition changes anything besides the spelling of its name, which
+/// is retained. A missing definition always needs to be added.
+fn needs_put(d: &Drawing, lt: &Linetype, reload: bool) -> bool {
+    d.linetype(&lt.name).is_none_or(|old| reload && (old.description != lt.description || old.pattern != lt.pattern))
+}
+
+/// Put `lt` into `d`: added, or replacing the definition of the same name when `reload`.
+fn put(d: &mut Drawing, lt: Linetype, reload: bool, out: &mut Loaded) {
+    warn_missing_style(d, &lt, out);
     match d.linetypes.by_name_mut(&lt.name) {
         Some(old) if reload => {
             out.reloaded.push(old.name.clone());
@@ -84,9 +96,30 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("linetype", format!("no linetype matching `{names}` in {source}")));
     }
     let reload = bool_or(p, "reload", false);
-    let d = s.doc_mut()?;
-    for lt in found {
-        put(d, lt, reload, &mut out);
+    let d = s.doc()?;
+    if let Some(cur) = str_param(p, "current")
+        && !["bylayer", "byblock"].contains(&cur.to_ascii_lowercase().as_str())
+        && d.linetype(cur).is_none()
+        && !found.iter().any(|lt| lt.name.eq_ignore_ascii_case(cur))
+    {
+        return Err(bad("linetype", format!("linetype `{cur}` is not loaded")));
+    }
+    if found.iter().any(|lt| needs_put(d, lt, reload)) {
+        let d = s.doc_mut()?;
+        for lt in found {
+            put(d, lt, reload, &mut out);
+        }
+    } else {
+        for lt in &found {
+            warn_missing_style(d, lt, &mut out);
+            if let Some(old) = d.linetype(&lt.name) {
+                if reload {
+                    out.reloaded.push(old.name.clone());
+                } else {
+                    out.kept.push(old.name.clone());
+                }
+            }
+        }
     }
     // Setting the current linetype and the listing are LINETYPE's own.
     let mut rest = p.clone();
@@ -122,11 +155,14 @@ pub(super) struct DashLinetype {
     names: String,
     /// Linetypes from the file that are already loaded, asked about one at a time.
     reloads: Vec<Linetype>,
+    /// Drawing on which the pending confirmations were based. A weak reference distinguishes
+    /// even a deleted and identically recreated definition, without keeping a drawing alive.
+    reload_doc: Weak<Drawing>,
 }
 
 impl DashLinetype {
     pub(super) fn new() -> Self {
-        DashLinetype { ask: Ask::Option, names: String::new(), reloads: Vec::new() }
+        DashLinetype { ask: Ask::Option, names: String::new(), reloads: Vec::new(), reload_doc: Weak::new() }
     }
 
     fn list(s: &mut Session) {
@@ -169,12 +205,11 @@ impl DashLinetype {
         if found.is_empty() {
             s.echo(format!("No linetype matching {} in {path}.", self.names));
         }
-        let d = s.doc_mut()?;
         for lt in found {
-            if d.linetype(&lt.name).is_some() {
+            if s.doc()?.linetype(&lt.name).is_some() {
                 self.reloads.push(lt);
             } else {
-                put(d, lt, false, &mut out);
+                put(s.doc_mut()?, lt, false, &mut out);
             }
         }
         for w in out.warnings.drain(..) {
@@ -185,6 +220,7 @@ impl DashLinetype {
         }
         // `reloads` is asked from its end: reversed, the questions follow the file's order.
         self.reloads.reverse();
+        self.reload_doc = Arc::downgrade(&s.state()?.doc);
         self.ask = if self.reloads.is_empty() { Ask::Option } else { Ask::Reload };
         Ok(())
     }
@@ -239,13 +275,25 @@ impl Interactive for DashLinetype {
             }
             Ask::LoadFile => self.load(s, &t)?,
             Ask::Reload => {
+                if !self.reload_doc.ptr_eq(&Arc::downgrade(&s.state()?.doc)) {
+                    self.reloads.clear();
+                    self.ask = Ask::Option;
+                    s.echo("The drawing changed. Load the linetypes again to confirm reloading.");
+                    return Ok(Step::Continue);
+                }
                 let yes = !t.to_ascii_lowercase().starts_with('n');
                 if let Some(lt) = self.reloads.pop() {
                     let name = lt.name.clone();
                     if yes {
-                        let mut out = Loaded::default();
-                        put(s.doc_mut()?, lt, true, &mut out);
-                        s.echo(format!("Linetype {name} reloaded."));
+                        if needs_put(s.doc()?, &lt, true) {
+                            let mut out = Loaded::default();
+                            put(s.doc_mut()?, lt, true, &mut out);
+                            // Our own confirmed edit does not invalidate the next question.
+                            self.reload_doc = Arc::downgrade(&s.state()?.doc);
+                            s.echo(format!("Linetype {name} reloaded."));
+                        } else {
+                            s.echo(format!("Linetype {name} unchanged."));
+                        }
                     }
                 }
                 if self.reloads.is_empty() {
