@@ -1047,6 +1047,55 @@ fn xbind_block_brings_its_table_and_multileader_styles() {
 }
 
 #[test]
+fn xbind_block_binds_the_text_styles_of_its_table_style() {
+    hooks();
+    let dir = folder("xbind-block-table-text-styles");
+    let mut source = site();
+    source.text_styles.push(TextStyle { name: "Notes".into(), width_factor: 0.5, ..TextStyle::default() });
+    let mut grid = TableStyle { name: "Grid".into(), ..TableStyle::metric() };
+    grid.set_cell_style(CellStyle { name: "Note".into(), text_style: "Notes".into(), ..CellStyle::default() });
+    source.table_styles.push(grid);
+    let mut plan = Block::new("Plan");
+    let table = EntityKind::Table(Table {
+        style: "Grid".into(),
+        col_widths: vec![10.0],
+        row_heights: vec![5.0],
+        cells: vec![vec![TableCell::default()]],
+        ..Table::default()
+    });
+    plan.entities.push(Entity::new(source.new_handle(), table));
+    source.blocks.insert("Plan".into(), Arc::new(plan));
+    save(&source, &dir.join("site.dxf"));
+
+    for ext in ["dxf", "dwg"] {
+        let path = dir.join(format!("host.{ext}"));
+        save(&host_with(&[("site.dxf", false)]), &path);
+        let mut s = Session::new();
+        open(&mut s, &path);
+        let bind = |s: &mut Session| {
+            let r = s.execute("xbind", &json!({ "type": "block", "names": "site|Plan" })).unwrap();
+            let d = s.doc().unwrap();
+            (r["bound"].clone(), d.table_styles.len(), d.text_styles.len())
+        };
+        let first = bind(&mut s);
+        assert_eq!(bind(&mut s), first, "{ext}: nothing added");
+        s.execute("-xref", &json!({ "option": "detach", "names": "site" })).unwrap();
+        s.execute("insert", &json!({ "name": "site$0$Plan", "at": [50, 0] })).unwrap();
+        s.execute("qsave", &json!({})).unwrap();
+
+        let mut s = Session::new();
+        open(&mut s, &path);
+        let d = s.doc().unwrap();
+        let style = d.table_styles.by_name("site$0$Grid").unwrap();
+        for (cell, text_style) in [("Note", "site$0$Notes"), ("Data", "site$0$Standard"), ("Title", "site$0$Standard")] {
+            let named = style.cell_style(cell).text_style;
+            assert!(d.text_style(&named).is_some(), "{ext}: {cell} names a missing text style {named}");
+            assert_eq!(named, text_style, "{ext}: {cell}");
+        }
+    }
+}
+
+#[test]
 fn bind_makes_the_xref_part_of_the_drawing() {
     hooks();
     let dir = folder("bind");

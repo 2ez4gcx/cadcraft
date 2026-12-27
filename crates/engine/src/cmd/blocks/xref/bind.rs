@@ -489,7 +489,7 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
             }
             let mut map: HashMap<(Sym, String), String> = HashMap::new();
             for (s, n) in used.into_inner() {
-                // A file can lack a style that is named: its users keep the name, as with XREF Bind.
+                // A file can lack a symbol that is named: its users keep the name, as with XREF Bind.
                 if !taken(d, s, &n) {
                     continue;
                 }
@@ -530,7 +530,13 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
             new
         }
         Sym::TableStyle => {
-            let Some(t) = d.table_styles.by_name(name).cloned() else { return Err(format!("no table style \"{name}\"")) };
+            let Some(mut t) = d.table_styles.by_name(name).cloned() else { return Err(format!("no table style \"{name}\"")) };
+            // Loading names the xref's own text styles in the cell styles: bind those with it.
+            for cs in &mut t.cell_styles {
+                if dep(&cs.text_style) && taken(d, Sym::Style, &cs.text_style) {
+                    cs.text_style = xbind_in(d, Sym::Style, &cs.text_style, depth + 1, copied)?;
+                }
+            }
             xbind_record(&mut d.table_styles, key, &rest, t, |t, new| t.name = new, same_record)
         }
     }
