@@ -13,7 +13,7 @@ use cadcraft_doc::library::{MIN_HATCH_PATTERN_SCALE, is_supported_hatch_pattern_
 use cadcraft_doc::{Drawing, Entity, EntityKind, Gradient, Handle, Hatch, HatchLoop, Space, ViewportBounds, entity_bounds};
 use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, point_in_polygon};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::helpers::lwpoly;
 use super::machines::{SelOutcome, SelectPhase, SelectRun};
@@ -1103,18 +1103,109 @@ fn add_hatches(s: &mut Session, st: &HatchSettings, groups: Vec<Vec<HatchLoop>>)
         dedup_loops(&mut all);
         vec![all]
     };
+    // Read once: new hatches don't change the order of the other objects.
+    let space = s.space();
+    let order = DrawOrder::of(s.doc()?, &space, s.viewport_frozen());
     let mut out = Vec::new();
     for loops in groups.into_iter().filter(|g| !g.is_empty()) {
-        let hatch = st.hatch(s, loops);
-        let h = s.add_entity(hatch)?;
-        // Hatches go under other objects (HPDRAWORDER = behind boundary).
-        let space = s.space();
+        // Read before the hatch is made: one that is not associative keeps no sources.
+        let kind = st.hatch(s, loops.clone());
+        let place = if let EntityKind::Hatch(h) = &kind { order.hatch_place(&loops, h) } else { None };
+        let h = s.add_entity(kind)?;
         if let Some(store) = s.doc_mut()?.space_mut(&space) {
-            store.send_to_back(h);
+            match place {
+                Some(backdrop) => store.move_next_to(h, backdrop, true),
+                None => store.send_to_back(h),
+            };
         }
         out.push(h);
     }
     Ok(out)
+}
+
+/// What decides the place of new hatches in the draw order of a space.
+struct DrawOrder {
+    /// The place of each object.
+    index: HashMap<Handle, usize>,
+    /// What is displayed and would hide a hatch under it (images, wipeouts, solid, gradient and
+    /// background fills), from the back.
+    backdrops: Vec<(usize, Handle, Bounds2)>,
+    images: HashSet<Handle>,
+}
+
+impl DrawOrder {
+    /// `frozen`: the layers frozen in the active viewport ([`Session::viewport_frozen`]).
+    fn of(d: &Drawing, space: &Space, frozen: &[String]) -> Self {
+        let mut order = Self { index: HashMap::new(), backdrops: Vec::new(), images: HashSet::new() };
+        for (i, e) in d.space(space).into_iter().flat_map(|st| st.iter()).enumerate() {
+            order.index.insert(e.handle, i);
+            let hides = match &e.kind {
+                EntityKind::Image(_) => order.images.insert(e.handle),
+                EntityKind::Wipeout(_) => true,
+                EntityKind::Hatch(h) => h.solid || h.gradient.is_some() || h.background.is_some(),
+                _ => false,
+            };
+            if hides && candidate(d, frozen, None, e) {
+                order.backdrops.push((i, e.handle, entity_bounds(d, e, 0)));
+            }
+        }
+        order
+    }
+
+    /// The object the new hatch `h` goes directly above: the highest backdrop that lies under the
+    /// lowest object of its boundary `loops` (islands included) and under its fill. `None` for the
+    /// back, where the hatch hides no text or line drawn before its boundary. An image whose frame
+    /// closes the boundary is a backdrop, not an outline.
+    fn hatch_place(&self, loops: &[HatchLoop], h: &Hatch) -> Option<Handle> {
+        let sources = || loops.iter().flat_map(|l| &l.sources).filter_map(|h| Some((*self.index.get(h)?, h)));
+        sources().next()?;
+        let lowest = sources().filter(|(_, h)| !self.images.contains(h)).map(|(i, _)| i).min().unwrap_or(usize::MAX);
+        let mut below = self.backdrops.iter().rev().filter(|(i, _, _)| *i < lowest).peekable();
+        below.peek()?;
+        let fill = FillArea::of(h);
+        below.find(|(_, _, b)| fill.reaches(b)).map(|(_, h, _)| *h)
+    }
+}
+
+/// The area a hatch fills, without the islands its style leaves empty.
+struct FillArea {
+    loops: Vec<Vec<Vec2>>,
+    bounds: Bounds2,
+    /// Overlaps up to this wide and high are a touch.
+    gap: Vec2,
+}
+
+impl FillArea {
+    fn of(h: &Hatch) -> Self {
+        let boxes: Vec<Bounds2> = h.loops.iter().map(|l| Polyline { vertices: l.vertices.clone(), closed: true }.bounds()).collect();
+        let bounds = boxes.iter().fold(Bounds2::EMPTY, |b, l| b.union(l));
+        // By the smallest loop: next to a large or distant one, a small circle must stay round.
+        let least = |size: fn(&Bounds2) -> f64| boxes.iter().map(size).filter(|v| *v > 0.0).fold(f64::INFINITY, f64::min);
+        let or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let tol = 1e-4 * or_zero(least(|b| b.width().max(b.height())));
+        let gap = Vec2::new(or_zero(least(Bounds2::width)), or_zero(least(Bounds2::height))) * 1e-6;
+        Self { loops: cadcraft_render::hatch_fill_loops(h, tol), bounds, gap }
+    }
+
+    /// Whether some of the box `b` is filled. A box that only touches the fill, such as that of the
+    /// fill next to it, is not.
+    fn reaches(&self, b: &Bounds2) -> bool {
+        let (min, max) = (
+            Vec2::new(b.min.x.max(self.bounds.min.x), b.min.y.max(self.bounds.min.y)),
+            Vec2::new(b.max.x.min(self.bounds.max.x), b.max.y.min(self.bounds.max.y)),
+        );
+        let gap = self.gap;
+        // Also false for a box that is empty or beside the fill.
+        let overlap = max.x - min.x > gap.x && max.y - min.y > gap.y;
+        if !overlap {
+            return false;
+        }
+        let inner = Bounds2 { min: min + gap * 0.5, max: max - gap * 0.5 };
+        // Without an edge of the fill in it, the box is filled as a whole or not at all.
+        let edges = || self.loops.iter().flat_map(|l| l.iter().zip(l.iter().cycle().skip(1)));
+        edges().any(|(p, q)| cadcraft_render::clip::clip_segment(*p, *q, &inner).is_some())
+            || self.loops.iter().filter(|l| point_in_polygon(l, inner.center())).count() % 2 == 1
+    }
 }
 
 fn run_hatch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1760,7 +1851,7 @@ mod tests {
 
     use super::*;
 
-    /// The drawing's only hatch and its handle (hatches go to the back of the draw order, so not the last entity).
+    /// The drawing's only hatch and its handle (hatches go behind other objects in the draw order, so not the last entity).
     fn only_hatch(s: &Session) -> (String, Hatch) {
         let d = s.doc().unwrap();
         d.model.iter().find_map(|e| if let EntityKind::Hatch(h) = &e.kind { Some((e.handle.hex(), h.clone())) } else { None }).unwrap()
