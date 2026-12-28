@@ -9,10 +9,10 @@
 
 use cadcraft_color::Color;
 use cadcraft_doc::{CellBorder, CellStyle, DataLink, Lineweight, MAX_CELL_STYLES, MAX_TABLE_PARTS, RawTag, Table, TableBreak, TableStyle};
-use craft_dxf::Tag;
+use craft_dxf::{Tag, Version};
 use serde::{Deserialize, Serialize};
 
-use crate::dxf_ext::{APP, xdata};
+use crate::dxf_ext::{APP, xdata, xdata_chunks};
 
 /// Marker of the cell styles in a TABLESTYLE's xdata.
 pub(crate) const CELLSTYLES: &str = "CELLSTYLES";
@@ -22,22 +22,6 @@ pub(crate) const TABLEX: &str = "TABLEX";
 const MAX_PAYLOAD: usize = 8 << 20;
 /// The documented cell types of a TABLESTYLE, in file order.
 pub(crate) const CELL_TYPES: [&str; 3] = [CellStyle::DATA, CellStyle::HEADER, CellStyle::TITLE];
-
-/// `text` cut into xdata strings of at most 250 bytes (at character boundaries).
-pub(crate) fn chunks(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if cur.len() + ch.len_utf8() > 250 {
-            out.push(std::mem::take(&mut cur));
-        }
-        cur.push(ch);
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
 
 /// The `1000` strings after `marker` in our xdata, joined; `None` without the marker.
 fn payload(tags: &[Tag], marker: &str) -> Option<String> {
@@ -76,7 +60,7 @@ pub(crate) fn cell_styles_xdata(s: &TableStyle) -> Vec<String> {
     let text_height = (s.cell_style(CellStyle::DATA).text_height != s.text_height).then_some(s.text_height);
     let payload = CellStylesPayload { v: 1, text_height, styles: s.cell_styles.clone() };
     let Ok(json) = serde_json::to_string(&payload) else { return Vec::new() };
-    std::iter::once(CELLSTYLES.to_string()).chain(chunks(&json)).collect()
+    std::iter::once(CELLSTYLES.to_string()).chain(json_strings(&json)).collect()
 }
 
 /// A colour from an ACI group value.
@@ -330,7 +314,138 @@ pub(crate) fn table_xdata(t: &Table) -> Vec<String> {
         return Vec::new();
     }
     let Ok(json) = serde_json::to_string(&x) else { return Vec::new() };
-    std::iter::once(TABLEX.to_string()).chain(chunks(&json)).collect()
+    std::iter::once(TABLEX.to_string()).chain(json_strings(&json)).collect()
+}
+
+/// A table's JSON in `1000` strings ([`xdata_chunks`]), its carets escaped so none is read as a
+/// control character's.
+fn json_strings(json: &str) -> Vec<String> {
+    xdata_chunks(&json.replace('^', CARET))
+}
+
+/// The text style a cell style of a DWG names, as the DXF it is read through spells the style's own
+/// name: with a space after each caret.
+pub(crate) fn text_style_of_bridge(name: &str) -> String {
+    name.replace("^ ", "^").replace('^', "^ ")
+}
+
+/// Tells, given the tags of a file in order, which are the strings with CADCraft's JSON of the tables
+/// and table styles. A table's style comes before it and is not one: the style itself has that name.
+fn is_table_json() -> impl FnMut(&Tag) -> bool {
+    let (mut table, mut ours, mut json) = (false, false, false);
+    move |t| {
+        match t.code {
+            0 => (table, ours, json) = (matches!(t.str().trim(), "ACAD_TABLE" | "TABLESTYLE"), false, false),
+            1001 => (ours, json) = (table && t.str().trim().eq_ignore_ascii_case(APP), false),
+            // No name has a quote.
+            1000 if ours => json |= t.str().starts_with("{\""),
+            _ => {}
+        }
+        json && t.code == 1000
+    }
+}
+
+/// Write the tables' JSON for the bridge to a DWG of `version`: its carets as a DXF's `^ `, which
+/// takes one character of the DWG where the JSON's `\u005e` takes six (a formula has one for each
+/// power), and in as few strings as the DWG allows. A caret before a space stays: acadrust writes
+/// both of `^` and `^ ` back as `^ `.
+pub(crate) fn table_json_to_bridge(tags: &mut Vec<Tag>, version: Version) {
+    let mut is_json = is_table_json();
+    let mut out = Vec::with_capacity(tags.len());
+    let mut json = String::new();
+    for t in tags.drain(..) {
+        if is_json(&t) {
+            json.push_str(&t.str());
+            continue;
+        }
+        if !json.is_empty() {
+            out.extend(bridge_strings(&std::mem::take(&mut json), version));
+        }
+        out.push(t);
+    }
+    out.extend(bridge_strings(&json, version));
+    *tags = out;
+}
+
+/// JSON text in `1000` strings of at most 250 units of a DWG of `version`: characters since 2007,
+/// before it bytes, of which a character outside the code page takes seven.
+fn bridge_strings(json: &str, version: Version) -> Vec<Tag> {
+    let short = json.replace("\\u005e ", "\0").replace(CARET, "^").replace('\0', "\\u005e ");
+    let (mut out, mut cur, mut size) = (Vec::new(), String::new(), 0);
+    for c in short.chars() {
+        let n = if c.is_ascii() || version >= Version::R2007 { c.len_utf16() } else { 7 * c.len_utf16() };
+        if size + n > 250 {
+            out.push(Tag::s(1000, std::mem::take(&mut cur)));
+            size = 0;
+        }
+        cur.push(c);
+        if c == '^' {
+            cur.push(' ');
+        }
+        size += n;
+    }
+    if !cur.is_empty() {
+        out.push(Tag::s(1000, cur));
+    }
+    out
+}
+
+/// Undo the carets of [`table_json_to_bridge`] in the DXF a DWG is read through.
+pub(crate) fn table_json_from_bridge(tags: &mut [Tag]) {
+    let mut is_json = is_table_json();
+    for t in tags {
+        if is_json(t) && t.str().contains("^ ") {
+            *t = Tag::s(1000, t.str().replace("^ ", "^"));
+        }
+    }
+}
+
+/// A caret in our JSON.
+const CARET: &str = "\\u005e";
+
+/// Most bytes of one application's extended data on one object of a DWG: its size is a signed 16-bit
+/// number, and acadrust leaves out the whole of a larger one.
+pub(crate) const DWG_MAX_XDATA: usize = 32_767;
+
+/// Whether a table's xdata may take more than [`DWG_MAX_XDATA`] bytes in some DWG version. A byte of
+/// UTF-8 takes at most four there: two in UTF-16, and a character's escapes seven or fourteen.
+pub(crate) fn may_exceed_dwg(t: &Table) -> bool {
+    (table_xdata(t).iter().map(|s| s.len() + 1).sum::<usize>() + t.style.len() + 16) * 4 > DWG_MAX_XDATA
+}
+
+/// The code page a DWG before 2007 is written in for the bridge's `code_page`: acadrust takes the
+/// names it doesn't know, such as `GBK`, for Windows-1252.
+fn dwg_code_page(code_page: &str) -> &str {
+    let name = code_page.to_ascii_lowercase();
+    let known = match name.strip_prefix("ansi_").or_else(|| name.strip_prefix("dos")) {
+        Some(number) => number.bytes().all(|b| b.is_ascii_digit()),
+        None => {
+            matches!(name.as_str(), "gb2312" | "big5" | "korean" | "johab" | "mac-roman")
+                || name.starts_with("iso8859-")
+                || name.starts_with("iso_8859-")
+        }
+    };
+    if known { code_page } else { "ANSI_1252" }
+}
+
+/// The handles of the tables among the bridge's `tags` whose CADCraft xdata takes more than
+/// [`DWG_MAX_XDATA`] bytes in a DWG of `version`, which before 2007 stores it in `code_page`.
+pub(crate) fn tables_exceeding_dwg(tags: &[Tag], version: Version, code_page: &str) -> Vec<String> {
+    let code_page = dwg_code_page(code_page);
+    let encoded = |s: &str| craft_dxf::write_ascii_in_page(&[Tag::s(1000, s)], code_page).len();
+    let empty = encoded("");
+    let size = |t: &Tag| match t.code {
+        // The bridge's `^ ` is one character of the DWG.
+        1000 if version >= Version::R2007 => 3 + 2 * t.str().replace("^ ", "^").encode_utf16().count(),
+        1000 => 4 + encoded(&t.str().replace("^ ", "^")) - empty,
+        1040 => 9,
+        _ => 3,
+    };
+    tags.chunk_by(|_, next| next.code != 0)
+        .filter(|r| r.first().is_some_and(|t| t.code == 0 && t.str() == "ACAD_TABLE"))
+        .filter(|r| xdata(r, APP).iter().map(size).sum::<usize>() > DWG_MAX_XDATA)
+        .filter_map(|r| r.iter().find(|t| t.code == 5).map(|t| t.str().to_string()))
+        .collect()
 }
 
 /// Apply a table's extra data from its xdata.
@@ -359,7 +474,7 @@ mod tests {
     #[test]
     fn chunks_respect_byte_limit_and_characters() {
         let s = "é".repeat(300);
-        let c = chunks(&s);
+        let c = xdata_chunks(&s);
         assert!(c.iter().all(|x| x.len() <= 250));
         assert_eq!(c.concat(), s);
     }
