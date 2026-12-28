@@ -339,7 +339,7 @@ pub fn handle(app: &mut CadApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
     app.opening.unattended = true;
     let out = handle_request(app, ctx, req);
     app.opening.unattended = false;
-    // A command the request ran may have asked for a bar (MENUBAR, TOOLBAR): apply it before
+    // A command the request ran may have asked for a bar (MENUBAR, TOOLBAR, RESTOREINTERFACE): apply it before
     // the next request, so a later query or `ui.set` sees the bars as they are now.
     app.sync_bars();
     out
