@@ -9,10 +9,10 @@ use cadcraft_engine::Session;
 use cadcraft_engine::cmd::file::{IoHooks, set_io};
 use cadcraft_engine::doc::color::Color;
 use cadcraft_engine::doc::foreign::{ForeignExtra, ForeignObject};
-use cadcraft_engine::doc::geom::{Bounds2, Vec3};
+use cadcraft_engine::doc::geom::{Bounds2, Vec2, Vec3};
 use cadcraft_engine::doc::{
-    Block, Circle, Common, DimStyle, Drawing, Entity, EntityKind, Handle, Insert, Layer, Leader, Line, Linetype, MAX_BLOCK_DEPTH, MLeader,
-    MLeaderStyle, RawTag, Space, Table, TableCell, TableStyle, TextStyle, Viewport, XrefStatus,
+    Block, CellStyle, Circle, Common, DashElement, DimStyle, Drawing, Entity, EntityKind, Handle, Insert, Layer, Leader, Line, Linetype,
+    MAX_BLOCK_DEPTH, MAX_CELL_STYLES, MLeader, MLeaderStyle, RawTag, Space, Table, TableCell, TableStyle, TextStyle, Viewport, XrefStatus,
 };
 use serde_json::json;
 
@@ -510,6 +510,98 @@ fn a_layer_state_follows_the_layers_bind_renames() {
     }
 }
 
+/// The mean of the points `d` draws above (`true`) or below y = -10.
+fn centre(d: &Drawing, above: bool) -> Vec2 {
+    let l = cadcraft_render::build(d, &cadcraft_engine::doc::Space::Model, &cadcraft_render::Options::default());
+    let points: Vec<Vec2> = l.prims.iter().flat_map(|p| l.points(p)).copied().filter(|q| (q.y > -10.0) == above).collect();
+    assert!(!points.is_empty());
+    points.iter().fold(Vec2::ZERO, |a, q| a + *q) * (1.0 / points.len() as f64)
+}
+
+#[test]
+fn an_xrefs_linetype_and_table_are_drawn_in_its_own_text_style() {
+    // The host has a text style of the same name, three times as narrow.
+    hooks();
+    let dir = folder("text-styles");
+    let notes = |width_factor: f64| TextStyle { name: "Notes".into(), width_factor, ..TextStyle::default() };
+    let mut x = Drawing::new_metric();
+    x.text_styles.push(notes(3.0));
+    let text = DashElement { text: Some("HTA".into()), style: Some("Notes".into()), offset: Vec2::new(-9.0, -0.5), ..DashElement::dash(-10.0) };
+    x.linetypes.push(Linetype { name: "HTA".into(), description: "HTA line".into(), pattern: vec![DashElement::dash(5.0), text] });
+    x.layers.push(Layer { name: "Cable".into(), linetype: "HTA".into(), ..Layer::default() });
+    line(&mut x, "Cable", (0.0, 0.0), (60.0, 0.0));
+    let mut grid = TableStyle { name: "Grid".into(), ..TableStyle::metric() };
+    grid.set_cell_style(CellStyle { text_style: "Notes".into(), ..grid.cell_style(CellStyle::DATA) });
+    let table = Table {
+        insert: Vec3::new(0.0, -20.0, 0.0),
+        col_widths: vec![60.0],
+        row_heights: vec![8.0],
+        cells: vec![vec![TableCell { text: "HTA".into(), ..TableCell::default() }]],
+        style: "Grid".into(),
+        text_height: grid.text_height,
+        ..Table::default()
+    };
+    x.table_styles.push(grid);
+    let h = x.new_handle();
+    x.model.push(Entity::new(h, EntityKind::Table(table)));
+    save(&x, &dir.join("site.dxf"));
+    let x = cadcraft_io::read(&std::fs::read(dir.join("site.dxf")).unwrap(), "site.dxf").unwrap();
+    let mut narrow = x.clone();
+    narrow.text_styles.by_name_mut("Notes").unwrap().width_factor = 1.0;
+    let same = |d: &Drawing, what: &str| {
+        for above in [true, false] {
+            assert!(centre(d, above).dist(centre(&x, above)) < 1e-6, "{what}, linetype {above}");
+            assert!(centre(d, above).dist(centre(&narrow, above)) > 1e-3, "{what}, linetype {above}: the styles are told apart");
+        }
+    };
+
+    let mut h = host_with(&[("site.dxf", false)]);
+    h.text_styles.push(notes(1.0));
+    let host = dir.join("host.dxf");
+    save(&h, &host);
+    let mut s = Session::new();
+    open(&mut s, &host);
+    same(s.doc().unwrap(), "loaded");
+
+    // The linetype is saved with the xref's layer, its text style isn't.
+    s.execute("qsave", &json!({})).unwrap();
+    let mut t = Session::new();
+    open(&mut t, &host);
+    same(t.doc().unwrap(), "saved and reopened");
+    t.execute("-xref", &json!({ "option": "bind" })).unwrap();
+    same(t.doc().unwrap(), "bound");
+}
+
+#[test]
+fn an_xrefs_table_style_full_of_cell_styles_keeps_its_own_title_header_and_data() {
+    hooks();
+    let dir = folder("full-table-style");
+    let mut x = Drawing::new_metric();
+    let mut grid = TableStyle { name: "Grid".into(), ..TableStyle::metric() };
+    for i in 0..MAX_CELL_STYLES {
+        grid.set_cell_style(CellStyle { name: format!("Custom {i}"), ..CellStyle::default() });
+    }
+    x.table_styles.push(grid);
+    save(&x, &dir.join("site.dxf"));
+    let host = dir.join("host.dxf");
+    save(&host_with(&[("site.dxf", false)]), &host);
+    let mut s = Session::new();
+    open(&mut s, &host);
+    s.execute("-xref", &json!({ "option": "bind" })).unwrap();
+    s.execute("tablestyle.cellstyle", &json!({ "style": "site$0$Grid", "name": "Data", "textHeight": 9 })).unwrap();
+    assert!(s.execute("tablestyle.cellstyle", &json!({ "style": "site$0$Grid", "name": "One more" })).is_err());
+    s.execute("qsave", &json!({})).unwrap();
+    let saved = cadcraft_io::read(&std::fs::read(&host).unwrap(), "host.dxf").unwrap();
+    for d in [s.doc().unwrap(), &saved] {
+        let grid = d.table_styles.by_name("site$0$Grid").unwrap();
+        for name in [CellStyle::TITLE, CellStyle::HEADER, CellStyle::DATA] {
+            assert_eq!(grid.cell_style(name).text_style, "site$0$Standard", "{name}");
+        }
+        assert!((grid.cell_style(CellStyle::DATA).text_height - 9.0).abs() < 1e-9);
+        assert!((0..MAX_CELL_STYLES).all(|i| grid.has_cell_style(&format!("Custom {i}"))));
+    }
+}
+
 fn raw(tags: &[(i32, &str)]) -> Vec<RawTag> {
     tags.iter().map(|(code, value)| RawTag { code: *code, value: (*value).into() }).collect()
 }
@@ -979,6 +1071,55 @@ fn xbind_block_brings_its_table_and_multileader_styles() {
         let arrow = arrow("site$1$Arrow");
         assert_eq!((arrow.dogleg, arrow.text_style.as_str()), (7.0, "site$0$Slant"), "{ext}");
         assert!(d.text_style("site$0$Slant").is_some(), "{ext}");
+    }
+}
+
+#[test]
+fn xbind_block_binds_the_text_styles_of_its_table_style() {
+    hooks();
+    let dir = folder("xbind-block-table-text-styles");
+    let mut source = site();
+    source.text_styles.push(TextStyle { name: "Notes".into(), width_factor: 0.5, ..TextStyle::default() });
+    let mut grid = TableStyle { name: "Grid".into(), ..TableStyle::metric() };
+    grid.set_cell_style(CellStyle { name: "Note".into(), text_style: "Notes".into(), ..CellStyle::default() });
+    source.table_styles.push(grid);
+    let mut plan = Block::new("Plan");
+    let table = EntityKind::Table(Table {
+        style: "Grid".into(),
+        col_widths: vec![10.0],
+        row_heights: vec![5.0],
+        cells: vec![vec![TableCell::default()]],
+        ..Table::default()
+    });
+    plan.entities.push(Entity::new(source.new_handle(), table));
+    source.blocks.insert("Plan".into(), Arc::new(plan));
+    save(&source, &dir.join("site.dxf"));
+
+    for ext in ["dxf", "dwg"] {
+        let path = dir.join(format!("host.{ext}"));
+        save(&host_with(&[("site.dxf", false)]), &path);
+        let mut s = Session::new();
+        open(&mut s, &path);
+        let bind = |s: &mut Session| {
+            let r = s.execute("xbind", &json!({ "type": "block", "names": "site|Plan" })).unwrap();
+            let d = s.doc().unwrap();
+            (r["bound"].clone(), d.table_styles.len(), d.text_styles.len())
+        };
+        let first = bind(&mut s);
+        assert_eq!(bind(&mut s), first, "{ext}: nothing added");
+        s.execute("-xref", &json!({ "option": "detach", "names": "site" })).unwrap();
+        s.execute("insert", &json!({ "name": "site$0$Plan", "at": [50, 0] })).unwrap();
+        s.execute("qsave", &json!({})).unwrap();
+
+        let mut s = Session::new();
+        open(&mut s, &path);
+        let d = s.doc().unwrap();
+        let style = d.table_styles.by_name("site$0$Grid").unwrap();
+        for (cell, text_style) in [("Note", "site$0$Notes"), ("Data", "site$0$Standard"), ("Title", "site$0$Standard")] {
+            let named = style.cell_style(cell).text_style;
+            assert!(d.text_style(&named).is_some(), "{ext}: {cell} names a missing text style {named}");
+            assert_eq!(named, text_style, "{ext}: {cell}");
+        }
     }
 }
 

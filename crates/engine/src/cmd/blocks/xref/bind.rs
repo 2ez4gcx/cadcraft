@@ -289,6 +289,21 @@ fn bind_one(d: &mut Drawing, key: &str, insert: bool, viewports: &mut ViewportNo
             t.text_style = n;
         }
     }
+    for t in &mut d.table_styles {
+        let mut cells = std::mem::take(&mut t.cell_styles);
+        cells.retain_mut(|cs| {
+            let Some(n) = get(Sym::Style, &cs.text_style) else { return true };
+            cs.text_style = n;
+            // Loading stored the implied styles to name the xref's Standard: those as implied again go.
+            t.base_cell_style(&cs.name).as_ref() != Some(&*cs)
+        });
+        t.cell_styles = cells;
+    }
+    for s in d.linetypes.iter_mut().flat_map(|t| t.pattern.iter_mut()).filter_map(|el| el.style.as_mut()) {
+        if let Some(n) = get(Sym::Style, s) {
+            *s = n;
+        }
+    }
     for name in &bound_blocks {
         if let Some(b) = d.blocks.get_mut(name) {
             let b = Arc::make_mut(b);
@@ -456,7 +471,8 @@ pub(crate) fn xbind(d: &mut Drawing, sym: Sym, names: &[String]) -> Result<Vec<S
 }
 
 fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut HashMap<(Sym, String), String>) -> Result<String, String> {
-    if depth > MAX_BLOCK_DEPTH {
+    // Only blocks nest: what the deepest one uses isn't a level more.
+    if sym == Sym::Block && depth > MAX_BLOCK_DEPTH {
         return Err("blocks are nested too deeply".into());
     }
     let (key, rest) = split(name).ok_or_else(|| format!("\"{name}\" is not an xref-dependent name"))?;
@@ -482,7 +498,10 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
             xbind_record(&mut d.layers, key, &rest, l, |t, new| t.name = new, same_record)
         }
         Sym::Linetype => {
-            let Some(t) = d.linetype(name).cloned() else { return Err(format!("no linetype \"{name}\"")) };
+            let Some(mut t) = d.linetype(name).cloned() else { return Err(format!("no linetype \"{name}\"")) };
+            for s in t.pattern.iter_mut().filter_map(|el| el.style.as_mut()).filter(|s| dep(s)) {
+                *s = xbind_in(d, Sym::Style, s, depth + 1, copied)?;
+            }
             xbind_record(&mut d.linetypes, key, &rest, t, |t, new| t.name = new, same_record)
         }
         Sym::Style => {
@@ -491,7 +510,7 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
         }
         Sym::DimStyle => {
             let Some(mut t) = d.dim_style(name).cloned() else { return Err(format!("no dimension style \"{name}\"")) };
-            if dep(&t.text_style) {
+            if dep(&t.text_style) && taken(d, Sym::Style, &t.text_style) {
                 t.text_style = xbind_in(d, Sym::Style, &t.text_style, depth + 1, copied)?;
             }
             for l in dim_style_linetypes(&mut t) {
@@ -503,7 +522,7 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
         }
         Sym::Block => {
             let Some(b) = d.block(name).cloned() else { return Err(format!("no block \"{name}\"")) };
-            // The dependent symbols its objects use are bound first.
+            // The dependent symbols its objects use are bound first (its file can lack one it names).
             let used: RefCell<BTreeSet<(Sym, String)>> = RefCell::default();
             for e in b.entities.iter() {
                 let mut e = (**e).clone();
@@ -516,9 +535,9 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
             }
             let mut map: HashMap<(Sym, String), String> = HashMap::new();
             for (s, n) in used.into_inner() {
-                // A file can lack the style its tables or multileaders name, or a linetype its objects
-                // name: they keep the name, as with XREF Bind.
-                if matches!(s, Sym::Linetype | Sym::MLeaderStyle | Sym::TableStyle) && !taken(d, s, &n) {
+                // A file can lack a symbol that is named, such as the style of a table or a linetype its
+                // objects name: its users keep the name, as with XREF Bind.
+                if !taken(d, s, &n) {
                     continue;
                 }
                 let to = xbind_in(d, s, &n, depth + 1, copied)?;
@@ -558,7 +577,13 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
             new
         }
         Sym::TableStyle => {
-            let Some(t) = d.table_styles.by_name(name).cloned() else { return Err(format!("no table style \"{name}\"")) };
+            let Some(mut t) = d.table_styles.by_name(name).cloned() else { return Err(format!("no table style \"{name}\"")) };
+            // Loading names the xref's own text styles in the cell styles: bind those with it.
+            for cs in &mut t.cell_styles {
+                if dep(&cs.text_style) && taken(d, Sym::Style, &cs.text_style) {
+                    cs.text_style = xbind_in(d, Sym::Style, &cs.text_style, depth + 1, copied)?;
+                }
+            }
             xbind_record(&mut d.table_styles, key, &rest, t, |t, new| t.name = new, same_record)
         }
     }
