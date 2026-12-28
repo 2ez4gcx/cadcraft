@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 
 use super::super::file::io;
 use super::super::modify::{explode_kind, keep_skewed, push_pieces};
-use super::purge::{Kind, candidates, leader_override_arrows, override_arrows, scan_reads_everything};
-use super::{referenced_block, references_block, valid_block_name};
-use crate::cmd::merge::{Renames, rename_override_arrows, rename_style_arrows};
+use super::purge::{Kind, array_blocks, candidates, object_blocks, scan_reads_everything, style_arrows};
+use super::{references_block, valid_block_name};
+use crate::cmd::merge::{Renames, rename_object_blocks, rename_style_arrows};
 use crate::cmd::{bad, bool_or, str_param};
 use crate::{EngineError, Result, Session};
 
@@ -171,7 +171,7 @@ pub(super) fn define_from(s: &mut Session, src: &Drawing, name: &str, only_neede
             }
         }
     };
-    if d.refedit.as_ref().is_some_and(|r| r.block == name) {
+    if super::refedit::holds_block(&d, &name) {
         return Err(bad("insert", format!("Block \"{name}\" is being edited in place; finish with REFCLOSE first.")));
     }
     let own_dim_styles = names_of(&d, Kind::Dimstyles);
@@ -304,29 +304,10 @@ fn reachable_by(d: &Drawing, roots: Vec<String>, follow: impl Fn(&str) -> bool) 
         if !seen.insert((*key).clone()) || !follow(&n) {
             continue;
         }
-        for e in b.entities.iter() {
-            todo.extend(block_roots(e));
-        }
-        // An array keeps its source, and a replacement outside its grid for when it grows.
-        if let Some(a) = &b.array {
-            todo.push(a.source.clone());
-            todo.extend(a.replaced.iter().map(|r| r.block.clone()));
-        }
+        todo.extend(b.entities.iter().flat_map(|e| object_blocks(e)));
+        todo.extend(array_blocks(b));
     }
     seen
-}
-
-/// The blocks object `e` names: the one it draws (also a dimension kept as it was read) and its
-/// arrowhead overrides.
-fn block_roots(e: &Entity) -> Vec<String> {
-    let mut roots: Vec<String> = referenced_block(e).into_iter().collect();
-    match &e.kind {
-        EntityKind::Dimension(dm) => roots.extend(override_arrows(dm)),
-        EntityKind::Leader(l) => roots.extend(leader_override_arrows(l)),
-        EntityKind::Unknown(u) => roots.extend(u.dimension_block().map(str::to_string)),
-        _ => {}
-    }
-    roots
 }
 
 /// The blocks the objects `ents` of `src` need ([`reachable`]), going into the blocks `follow`
@@ -336,17 +317,14 @@ pub(in crate::cmd) fn blocks_shown_by<'a>(
     ents: impl Iterator<Item = &'a Arc<Entity>>,
     follow: impl Fn(&str) -> bool,
 ) -> BTreeSet<String> {
-    reachable_by(src, ents.flat_map(|e| block_roots(e)).collect(), follow)
+    reachable_by(src, ents.flat_map(|e| object_blocks(e)).collect(), follow)
 }
 
 /// The blocks the objects `ents` of `src` need ([`reachable`]): the ones they refer to, what
 /// those need, and the arrowheads of the dimension styles of `src`.
 pub(in crate::cmd) fn needed_blocks<'a>(src: &Drawing, ents: impl Iterator<Item = &'a Entity>) -> BTreeSet<String> {
-    let mut roots: Vec<String> = ents.flat_map(block_roots).collect();
-    for st in &src.dim_styles {
-        let arrows = [&st.arrow_block, &st.arrow_block1, &st.arrow_block2, &st.leader_arrow_block];
-        roots.extend(arrows.into_iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()));
-    }
+    let mut roots: Vec<String> = ents.flat_map(object_blocks).collect();
+    roots.extend(src.dim_styles.iter().flat_map(style_arrows));
     reachable(src, roots)
 }
 
@@ -428,28 +406,7 @@ pub(in crate::cmd) fn adopt(d: &mut Drawing, src: &Drawing, e: &Entity, renames:
         foreign.adopt_tree(&src.foreign, &tree, &fresh, e.handle);
         foreign.entities.entry(e.handle).or_default().xdict = fresh.first().copied();
     }
-    match &mut e.kind {
-        EntityKind::Insert(i) => {
-            if let Some(n) = renames.get(&i.block) {
-                i.block = n.clone();
-            }
-        }
-        EntityKind::Dimension(dm) => {
-            if let Some(n) = dm.block.as_ref().and_then(|b| renames.get(b)) {
-                dm.block = Some(n.clone());
-            }
-            rename_override_arrows(&mut dm.overrides, renames);
-        }
-        EntityKind::Leader(l) => rename_override_arrows(&mut l.overrides, renames),
-        EntityKind::MLeader(m) => {
-            if let Some(b) = &mut m.block
-                && let Some(n) = renames.get(&b.block)
-            {
-                b.block = n.clone();
-            }
-        }
-        _ => {}
-    }
+    rename_object_blocks(&mut e, renames);
     e
 }
 
@@ -491,6 +448,7 @@ pub(super) fn json_params(s: &mut Session, p: &Value) -> Result<(Value, Option<u
 
 #[cfg(test)]
 mod tests {
+    use super::super::referenced_block;
     use super::*;
 
     #[test]

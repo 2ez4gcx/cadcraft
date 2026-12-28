@@ -201,6 +201,10 @@ pub fn refusal(d: &Drawing, name: &str) -> Option<String> {
     if b.anonymous || b.name.starts_with('*') {
         return Some(format!("\"{}\" is an anonymous block made by another object; it can't be edited in the Block Editor.", b.name));
     }
+    // Its save would put objects in the xref's block that REFCLOSE Save can't tell from another file's.
+    if d.refedit.as_ref().is_some_and(|r| r.xref.is_some() && r.block.eq_ignore_ascii_case(&b.name)) {
+        return Some(format!("Block \"{}\" is being edited in place; finish with REFCLOSE first.", b.name));
+    }
     None
 }
 
@@ -497,6 +501,7 @@ impl DocState {
         self.mspace = None;
         self.tiles = Default::default();
         self.views.clear();
+        self.first_frame_fits.clear();
         self.view_history.clear();
         self.block_edit = Some(be);
         self.editor_epoch = self.editor_epoch.wrapping_add(1);
@@ -628,6 +633,7 @@ impl DocState {
         self.mspace = host.mspace;
         self.tiles = host.tiles;
         self.views = host.views;
+        self.first_frame_fits = host.first_frame_fits;
         self.view_history = host.view_history;
         self.editor_epoch = self.editor_epoch.wrapping_add(1);
         self.shown_drawing_id = host.shown_drawing_id;
