@@ -1217,6 +1217,26 @@ impl TextBoxes {
         single.chain(arrays)
     }
 
+    /// Add `placed`, the boxes of the first copy of the block reference `ins` in drawing
+    /// coordinates, for each of its copies. `to` places the reference in the drawing.
+    fn add_copies(&mut self, ins: &cadcraft_doc::Insert, to: cadcraft_geom::Mat3, mut placed: Vec<Vec<Vec2>>) {
+        let (rows, cols) = ins.array_size();
+        if (rows, cols) == (1, 1) {
+            self.single.append(&mut placed);
+        } else if !placed.is_empty() {
+            // (With no box placed there is none to repeat, only copies to go through.)
+            let step = (to.apply_vec(ins.copy_offset(0, 1)), to.apply_vec(ins.copy_offset(1, 0)));
+            // Copies on top of each other are one.
+            let count = |step: Vec2, n: u32| if step == Vec2::ZERO { 1 } else { n };
+            self.arrays.push(TextArray {
+                bounds: Bounds2::from_points(placed.iter().flatten().copied()),
+                boxes: placed,
+                step,
+                size: (count(step.0, cols), count(step.1, rows)),
+            });
+        }
+    }
+
     fn bytes(&self) -> usize {
         let boxes = |b: &[Vec<Vec2>]| b.iter().map(|o| size_of::<Vec<Vec2>>() + size_of_val(&**o)).sum::<usize>();
         boxes(&self.single) + self.arrays.iter().map(|a| size_of::<TextArray>() + boxes(&a.boxes)).sum::<usize>()
@@ -1397,15 +1417,18 @@ fn reference_text_outlines<'a>(
     let attmode = d.header.i64("ATTMODE", 1);
     let block = d.block(&ins.block);
     let definitions = attribute_definitions(block);
+    let mut attributes: Vec<Vec<Vec2>> = Vec::new();
     for a in &ins.attribs {
         if !work.take() {
-            return;
+            break;
         }
         let shown = attribute_drawn(d, a, &definitions, (layer, outer), attmode, view.frozen());
         if let Some(o) = shown.then(|| attribute_box(d, a)).flatten() {
-            work.out.single.push(o.into_iter().map(|q| to.apply(q)).collect());
+            attributes.push(o.into_iter().map(|q| to.apply(q)).collect());
         }
     }
+    // Every copy of an array shows them, also when the block is missing.
+    work.out.add_copies(ins, to, attributes);
     let Some(blk) = block else { return };
     // The shown text of the block, in block coordinates: its own TEXT and MTEXT, a constant
     // attribute definition's value unless the reference carries an attribute of that tag (then
@@ -1465,21 +1488,7 @@ fn reference_text_outlines<'a>(
             }
             placed.push(o.iter().map(|q| m.apply(*q)).collect::<Vec<Vec2>>());
         }
-        let (rows, cols) = ins.array_size();
-        if (rows, cols) == (1, 1) {
-            work.out.single.append(&mut placed);
-        } else if !placed.is_empty() {
-            // (With no work left there is no box to repeat, only copies to go through.)
-            let step = (to.apply_vec(ins.copy_offset(0, 1)), to.apply_vec(ins.copy_offset(1, 0)));
-            // Copies on top of each other are one.
-            let count = |step: Vec2, n: u32| if step == Vec2::ZERO { 1 } else { n };
-            work.out.arrays.push(TextArray {
-                bounds: Bounds2::from_points(placed.iter().flatten().copied()),
-                boxes: placed,
-                step,
-                size: (count(step.0, cols), count(step.1, rows)),
-            });
-        }
+        work.out.add_copies(ins, to, placed);
     }
     // Every nested reference entered takes one unit of work, so a huge array costs no more than
     // the work left.
