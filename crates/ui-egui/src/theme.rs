@@ -1385,14 +1385,10 @@ pub fn apply(ctx: &egui::Context, theme: Theme, follow_system: bool) {
 
 // The synthetic TrueType file the render and PDF tests build too: the fonts layer's test-only
 // helper, inlined rather than published or depended on.
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "../../fonts/tests/support/sfnt.rs"]
-mod sfnt;
-
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../fonts/tests/support/sfnt.rs"]
-mod sfnt_support;
+mod sfnt;
 
 #[cfg(test)]
 mod tests {
@@ -2006,7 +2002,7 @@ mod tests {
 
     /// A synthetic font with one square glyph per character of [`SHARED_HAN`], named `family`.
     fn han_font(family: &str) -> Vec<u8> {
-        use super::sfnt_support as sfnt;
+        use super::sfnt;
         let square = vec![(0, 0), (100, 0), (100, 100), (0, 100)];
         let mut glyphs = vec![sfnt::notdef()];
         let mut cmap = Vec::new();
