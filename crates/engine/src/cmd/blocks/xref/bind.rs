@@ -3,9 +3,9 @@
 //!
 //! A dependent symbol `xref|name` becomes `xref$0$name` (the first free number; XBIND uses an
 //! equal definition it meets before that) when bound, or plain `name` with XREF Bind's Insert type
-//! (a host symbol of that name is then used instead, except for an unnamed block such as `*U1`,
-//! which gets a free number). Names of nested xrefs (`xref|nested|name`) bind with every `|`
-//! written `$0$`.
+//! (a host symbol of that name is then used instead). Unnamed blocks such as `*U1` and blocks
+//! named like an xref being bound get free names on collision. Names of nested xrefs
+//! (`xref|nested|name`) bind with every `|` written `$0$`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -157,6 +157,40 @@ fn rename_symbol(d: &mut Drawing, sym: Sym, old: &str, new: &str, merge: bool) {
 
 const TABLES: [Sym; 7] = [Sym::Linetype, Sym::Style, Sym::Layer, Sym::DimStyle, Sym::MLeaderStyle, Sym::TableStyle, Sym::Block];
 
+/// Insert must not replace a block with a root we are binding, even one already bound by this
+/// command. Reserve the other blocks' Insert names too: a nested block may need `site$0$site`.
+fn insert_renames(d: &Drawing, keys: &[String]) -> crate::Result<HashMap<String, String>> {
+    let roots: HashSet<_> = keys.iter().map(|k| k.to_ascii_uppercase()).collect();
+    let mut taken = HashSet::new();
+    let mut clashes = Vec::new();
+    // In block name order, the first spelling in each xref keeps the flattened name.
+    // Other xrefs can still share it. Unnamed blocks have their own numbering in bind_one.
+    let mut seen = HashSet::new();
+    for old in d.blocks.keys() {
+        if let Some((key, rest)) = split(old)
+            && roots.contains(&key.to_ascii_uppercase())
+        {
+            let name = bound_name(d, Sym::Block, key, rest, true, None);
+            let upper = name.to_ascii_uppercase();
+            if roots.contains(&upper) || (!unnamed(rest) && !seen.insert((key.to_ascii_uppercase(), upper.clone()))) {
+                clashes.push((old, key, name));
+            } else {
+                taken.insert(upper);
+            }
+        } else {
+            taken.insert(old.to_ascii_uppercase());
+        }
+    }
+    let mut renames = HashMap::new();
+    for (old, key, name) in clashes {
+        let new = first_free_bound_name(d, Sym::Block, key, &name, Some(&taken))
+            .ok_or_else(|| bad("-xref", format!("no free local name for \"{old}\"")))?;
+        taken.insert(new.to_ascii_uppercase());
+        renames.insert(old.clone(), new);
+    }
+    Ok(renames)
+}
+
 /// A later xref can merge into a layer created by an earlier one in the same command.
 #[derive(Default)]
 struct ViewportNotes {
@@ -165,10 +199,11 @@ struct ViewportNotes {
 }
 
 pub(super) fn bind(d: &mut Drawing, keys: &[String], insert: bool) -> crate::Result<Vec<String>> {
+    let renames = insert.then(|| insert_renames(d, keys)).transpose()?;
     let mut notes = Vec::new();
     let mut viewports = ViewportNotes::default();
     for key in keys {
-        notes.extend(bind_one(d, key, insert, &mut viewports)?);
+        notes.extend(bind_one(d, key, renames.as_ref(), &mut viewports)?);
     }
     let mut own = Vec::new();
     for target in viewports.differed {
@@ -185,7 +220,7 @@ pub(super) fn bind(d: &mut Drawing, keys: &[String], insert: bool) -> crate::Res
 }
 
 /// XREF Bind: xref `key` (loaded) becomes a normal block, its dependent symbols the host's.
-fn bind_one(d: &mut Drawing, key: &str, insert: bool, viewports: &mut ViewportNotes) -> crate::Result<Vec<String>> {
+fn bind_one(d: &mut Drawing, key: &str, insert: Option<&HashMap<String, String>>, viewports: &mut ViewportNotes) -> crate::Result<Vec<String>> {
     let b = d.block(key).ok_or_else(|| bad("-xref", format!("no xref \"{key}\"")))?;
     if b.xref_path.is_none() {
         return Err(bad("-xref", format!("\"{key}\" is not an xref")));
@@ -195,17 +230,18 @@ fn bind_one(d: &mut Drawing, key: &str, insert: bool, viewports: &mut ViewportNo
     }
     let key = b.name.clone();
     let prefix = format!("{key}|");
-    if insert {
+    if let Some(renames) = insert {
         let destination = |name: &str| {
-            // An unnamed block never gives way to the host's.
-            let rest = name.get(prefix.len()..).filter(|rest| has_prefix(name, &prefix) && !unnamed(rest))?;
+            // Blocks getting a free name never give way to the host's.
+            let rest = name.get(prefix.len()..).filter(|rest| has_prefix(name, &prefix) && !unnamed(rest) && !renames.contains_key(name))?;
             d.block(&bound_name(d, Sym::Block, &key, rest, true, None))
         };
         // Check the root and the dependent blocks that will survive the merge.
         let copied = d.blocks.values().filter(|b| has_prefix(&b.name, &prefix) && destination(&b.name).is_none());
         for e in std::iter::once(b).chain(copied).flat_map(|b| b.entities.iter()) {
             if let EntityKind::Insert(ins) = &e.kind
-                && let (Some(saved), Some(current)) = (d.block(&ins.block), destination(&ins.block))
+                && let Some(saved) = d.block(&ins.block)
+                && let Some(current) = destination(&saved.name)
             {
                 roomtag::check_reused_definition(d, e, saved, current).map_err(|why| bad("-xref", why))?;
             }
@@ -225,7 +261,10 @@ fn bind_one(d: &mut Drawing, key: &str, insert: bool, viewports: &mut ViewportNo
         let mut blocks: Option<HashSet<String>> = (sym == Sym::Block).then(|| d.blocks.keys().map(|k| k.to_ascii_uppercase()).collect());
         for old in names(d, sym).into_iter().filter(|n| has_prefix(n, &prefix)) {
             let rest = old.get(prefix.len()..).unwrap_or_default();
-            let mut new = bound_name(d, sym, &key, rest, insert, blocks.as_ref());
+            let mut new = match (sym, insert) {
+                (Sym::Block, Some(renames)) => renames.get(&old).cloned().unwrap_or_else(|| bound_name(d, sym, &key, rest, true, None)),
+                _ => bound_name(d, sym, &key, rest, insert.is_some(), blocks.as_ref()),
+            };
             if let Some(set) = blocks.as_ref().filter(|set| set.contains(&new.to_ascii_uppercase()))
                 && unnamed(rest)
             {
