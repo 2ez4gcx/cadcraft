@@ -152,7 +152,7 @@ fn constrained(pts: &[Vec2], angles: [f64; 2], p: Vec2) -> Vec2 {
 pub(super) fn note_point(s: &mut Session, base: Option<Vec2>, p: Vec2) {
     s.last_point = p;
     // With the Z it was given (a typed `x,y,z`), as LASTPOINT keeps it.
-    s.last_point_z = (p, s.point_z());
+    s.last_point_z = (p, s.point_z);
     if let Some(b) = base.filter(|b| b.dist(p) > 1e-12) {
         s.last_segment = Some((b, p));
     }

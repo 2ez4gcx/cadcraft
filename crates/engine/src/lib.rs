@@ -150,6 +150,14 @@ pub enum Origin {
     Program,
 }
 
+/// The Z of a point being entered, and whether the point names one: typed as a third number, or
+/// found on the object snapped to, or kept from the point it is relative to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EnteredZ {
+    pub z: f64,
+    pub given: bool,
+}
+
 /// The editor session: open drawings, settings, the running command and the command log.
 pub struct Session {
     pub docs: Vec<DocState>,
@@ -225,10 +233,11 @@ pub struct Session {
     pub last_point: Vec2,
     /// LASTPOINT's Z, as `(last_point, z)`: it holds only while `last_point` is still that point
     /// (whatever sets `last_point` without a Z puts it back on z = 0). See [`Session::last_point3`].
-    last_point_z: (Vec2, f64),
+    last_point_z: (Vec2, EnteredZ),
     /// The Z of the point being entered: the third number of a typed point
-    /// ([`prompt::parse_point3_with`]), 0 for a picked one. See [`Session::point_z`].
-    point_z: f64,
+    /// ([`prompt::parse_point3_with`]) or what an object snap found, 0 for a picked one. See
+    /// [`Session::point_z`] and [`Session::point_height`].
+    point_z: EnteredZ,
     /// How the point being entered was typed, `(vector, place)`: the numbers typed as a world
     /// vector ([`Session::parse_typed_displacement`]) and the point they name (what LASTPOINT
     /// gets). Set by the command line around the input; `None` for a picked point.
@@ -378,8 +387,8 @@ impl Session {
             last_paste_table: None,
             last_paste_image: None,
             last_point: Vec2::ZERO,
-            last_point_z: (Vec2::ZERO, 0.0),
-            point_z: 0.0,
+            last_point_z: (Vec2::ZERO, EnteredZ::default()),
+            point_z: EnteredZ::default(),
             point_typed: None,
             feed_typed: None,
             last_point_vec: None,

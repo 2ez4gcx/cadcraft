@@ -14,7 +14,7 @@ use cadcraft_geom::Vec2;
 
 use crate::prompt::{Accept, Input, Prompt};
 use crate::snap::{SnapHit, mode};
-use crate::{Result, Session};
+use crate::{EnteredZ, Result, Session};
 
 /// The most modifiers pending at once (bounds hostile scripts such as `FROM FROM FROM …`).
 const MAX_FRAMES: usize = 32;
@@ -76,7 +76,7 @@ pub enum Frame {
     /// `FROM`: the base point once given, then the offset point.
     From { base: Option<Vec2> },
     /// `M2P`/`MTP`: the first point once given (with its Z), then the second.
-    Mid { first: Option<Vec2>, z: f64 },
+    Mid { first: Option<Vec2>, z: EnteredZ },
     /// A point filter: the point to take `keep` from once given, then the rest.
     Filter { keep: Axes, first: Option<Vec2> },
     /// `<a`: the next point lies on the line through `base` in direction `dir` (a unit vector).
@@ -89,7 +89,7 @@ pub enum Frame {
     TempTrack,
     /// `TK` (tracking): a run of points, each straight across or up from the one before; Enter
     /// ends it and hands down the last (with its Z).
-    Track { last: Option<Vec2>, z: f64 },
+    Track { last: Option<Vec2>, z: EnteredZ },
 }
 
 impl Frame {
@@ -263,11 +263,11 @@ impl Session {
         let b = b.to_ascii_lowercase();
         match b.as_str() {
             "from" | "fro" => Some(Frame::From { base: None }),
-            "m2p" | "mtp" => Some(Frame::Mid { first: None, z: 0.0 }),
+            "m2p" | "mtp" => Some(Frame::Mid { first: None, z: EnteredZ::default() }),
             "tt" => Some(Frame::TempTrack),
             // TK, or TRACKING from three letters (TRA, TRACK).
-            "tk" => Some(Frame::Track { last: None, z: 0.0 }),
-            _ if b.len() >= 3 && "tracking".starts_with(&b) => Some(Frame::Track { last: None, z: 0.0 }),
+            "tk" => Some(Frame::Track { last: None, z: EnteredZ::default() }),
+            _ if b.len() >= 3 && "tracking".starts_with(&b) => Some(Frame::Track { last: None, z: EnteredZ::default() }),
             _ => None,
         }
     }
@@ -425,13 +425,13 @@ impl Session {
                     self.point_mods.push(Frame::From { base: Some(p) });
                     // `@dx,dy` at "<Offset>:" is measured from the base point.
                     self.last_point = p;
-                    self.last_point_z = (p, self.point_z());
+                    self.last_point_z = (p, self.point_z);
                     return Ok(Took::Modifier(depth));
                 }
                 Frame::Mid { first: None, .. } => {
                     self.point_mods.push(Frame::Mid { first: Some(p), z: self.point_z });
                     self.last_point = p;
-                    self.last_point_z = (p, self.point_z());
+                    self.last_point_z = (p, self.point_z);
                     return Ok(Took::Modifier(depth));
                 }
                 Frame::Filter { keep, first: None } => {
@@ -441,15 +441,15 @@ impl Session {
                 Frame::TempTrack => {
                     self.tracking.acquire_temporary(p);
                     self.last_point = p;
-                    self.last_point_z = (p, self.point_z());
+                    self.last_point_z = (p, self.point_z);
                     return Ok(Took::Modifier(depth));
                 }
                 Frame::Track { last, .. } => {
                     // Each point after the first goes straight across or up from the last one.
                     let q = last.map_or(p, |l| crate::snap::ortho_at(l, p, self.drafting_settings().ucs_angle));
-                    self.point_mods.push(Frame::Track { last: Some(q), z: self.point_z() });
+                    self.point_mods.push(Frame::Track { last: Some(q), z: self.point_z });
                     self.last_point = q;
-                    self.last_point_z = (q, self.point_z());
+                    self.last_point_z = (q, self.point_z);
                     return Ok(Took::Modifier(depth));
                 }
                 // The offset point is already measured from the base (`@` reads the last point).
@@ -457,7 +457,7 @@ impl Session {
                 Frame::Mid { first: Some(f), z } => {
                     p = (f + p) * 0.5;
                     // Midway in Z too: between two snapped levels, or typed `x,y,z` points.
-                    self.point_z = (z + self.point_z) * 0.5;
+                    self.point_z = EnteredZ { z: (z.z + self.point_z.z) * 0.5, given: z.given && self.point_z.given };
                 }
                 Frame::Filter { keep, first: Some(f) } => p = keep.combine_in(&self.input_ucs(), f, p),
                 Frame::Angle { base, dir } => p = base + dir * (p - base).dot(dir),
@@ -478,7 +478,7 @@ impl Session {
                         Some(h) if self.point_mods.is_empty() => return self.input_snapped(h).map(|()| Took::Nothing),
                         Some(h) => {
                             // The Z of what it snapped to, as for a snapped pick (OSNAPZ-aware).
-                            self.point_z = if h.viewport.is_none() { self.snap_z(&h) } else { 0.0 };
+                            self.point_z = if h.viewport.is_none() { self.snap_z(&h) } else { EnteredZ::default() };
                             p = h.point;
                         }
                         None => {

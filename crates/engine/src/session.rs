@@ -29,7 +29,7 @@ pub(crate) struct PendingInput {
     select_mode: Option<select::SelectMode>,
     select_single: bool,
     /// LASTPOINT and its Z, unless the transparent command is there to set it.
-    last_point: Option<(Vec2, (Vec2, f64))>,
+    last_point: Option<(Vec2, (Vec2, crate::EnteredZ))>,
 }
 
 impl PendingInput {

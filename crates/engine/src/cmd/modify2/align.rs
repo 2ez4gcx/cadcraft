@@ -1,42 +1,120 @@
 use super::{
-    Accept, EntityKind, Handle, Input, Interactive, Mat3, Prompt, Result, SelOutcome, SelectPhase, Session, Step, Value, Vec2, bool_or, curves, json,
-    line, point_param, point_req, targets,
+    Accept, EntityKind, Handle, Input, Interactive, Mat3, Prompt, Result, SelOutcome, SelectPhase, Session, Step, Value, Vec2, bad, bool_or, curves,
+    json, line, other, targets,
 };
+use crate::cmd::point3_value;
 
 // =====================================================================================
 // ALIGN
 // =====================================================================================
 
-pub(crate) fn align_matrix(s1: Vec2, d1: Vec2, pair2: Option<(Vec2, Vec2)>, scale: bool) -> Mat3 {
-    let mut m = Mat3::translate(d1 - s1);
-    if let Some((s2, d2)) = pair2 {
-        let vs = s2 - s1;
-        let vd = d2 - d1;
-        if vs.len() > 1e-12 && vd.len() > 1e-12 {
-            m = Mat3::rotate_about(d1, vd.angle() - vs.angle()).then_before(m);
-            if scale {
-                m = Mat3::scale_about(d1, vd.len() / vs.len()).then_before(m);
-            }
-        }
+/// A point of a pair, with its height when it was given one.
+#[derive(Clone, Copy)]
+struct Place {
+    p: Vec2,
+    z: Option<f64>,
+}
+
+/// What ALIGN does to the objects: `m` seen from above, scaling by `f`, and the height of the
+/// first source point landing at that of its destination. Without `heights` they keep theirs.
+struct Alignment {
+    m: Mat3,
+    f: f64,
+    heights: Option<(f64, f64)>,
+}
+
+/// How far, as a part of its length, a short pair may miss what is asked of it.
+const FIT: f64 = 1e-4;
+
+/// How far a pair of any length may: what coordinates copied at the four decimals the command line
+/// shows are rounded by. Each is up to 0.00005 off, so the vector between two points up to 0.0001
+/// along each axis, 0.00018 in all; that of the source and that of the destination, 0.00035.
+const ROUNDED: f64 = 4e-4;
+
+/// The most a pair `len` long may miss by. Coordinates scaled by `k` have their rounding scaled too.
+fn slack(len: f64, k: f64) -> f64 {
+    (FIT * len).min(ROUNDED * k.max(1.0))
+}
+
+/// The move that takes `s1` to `d1` and turns the direction of `s2` to that of `d2`, with `scale`
+/// also its length. Objects turn about the Z axis only: two pairs that tilt them are refused. A
+/// pair with a point that has no height is worked out as seen from above.
+fn alignment(s1: Place, d1: Place, pair2: Option<(Place, Place)>, scale: bool) -> Result<Alignment> {
+    let heights = s1.z.zip(d1.z);
+    let mut a = Alignment { m: Mat3::translate(d1.p - s1.p), f: 1.0, heights };
+    let Some((s2, d2)) = pair2 else { return Ok(a) };
+    let (vs, vd) = (s2.p - s1.p, d2.p - d1.p);
+    let rises = heights.zip(s2.z.zip(d2.z)).map(|((zs1, zd1), (zs2, zd2))| (zs2 - zs1, zd2 - zd1));
+    let (rs, rd) = rises.unwrap_or((0.0, 0.0));
+    let (ls, ld) = (vs.len().hypot(rs), vd.len().hypot(rd));
+    if ls <= 1e-12 || ld <= 1e-12 {
+        return Ok(a);
     }
-    m
+    // Turning about Z keeps how far a direction goes across and how far up.
+    let k = ld / ls;
+    if rises.is_some() && (vs.len() * k - vd.len()).hypot(rs * k - rd) > slack(ld, k) {
+        return Err(other("The second pair of points tilts the objects out of the XY plane; ALIGN cannot do that."));
+    }
+    // An upright pair has no direction seen from above: what it leans by can be rounding alone.
+    if vs.len() > slack(ls, 1.0) && vd.len() > slack(ld, 1.0) {
+        a.m = Mat3::rotate_about(d1.p, vd.angle() - vs.angle()).then_before(a.m);
+    }
+    if scale {
+        a.f = k;
+        a.m = Mat3::scale_about(d1.p, a.f).then_before(a.m);
+    }
+    Ok(a)
+}
+
+/// The objects aligned, and those of them that store no height and so stayed at theirs.
+fn align(s: &mut Session, hs: &[Handle], a: &Alignment) -> Result<(Vec<Handle>, Vec<Handle>)> {
+    let Some((from, to)) = a.heights else {
+        return Ok((crate::cmd::modify::transform_entities(s, hs, &a.m, false)?, Vec::new()));
+    };
+    let done = crate::cmd::modify::place_entities(s, hs, &a.m, a.f, (from, to), false)?;
+    let mut kept = Vec::new();
+    // They lie at Z 0, which goes to this height.
+    if (to - from * a.f).abs() > 1e-9 {
+        let d = s.doc()?;
+        let flat =
+            |h: &Handle| d.entity(*h).is_some_and(|e| matches!(e.kind, EntityKind::Spline(_) | EntityKind::Region(_) | EntityKind::Wipeout(_)));
+        kept.extend(done.iter().copied().filter(flat));
+    }
+    if !kept.is_empty() {
+        s.echo(format!("{} object(s) (splines, regions, wipeouts) have no height to change and stayed at theirs.", kept.len()));
+    }
+    Ok((done, kept))
+}
+
+/// The point `key` of ALIGN's parameters, with a height only when `v` gives one.
+fn place_param(key: &str, v: &Value) -> Result<Option<Place>> {
+    let given = match v {
+        Value::Array(a) => a.len() > 2,
+        Value::String(t) => t.matches(',').count() == 2,
+        _ => v.get("z").is_some(),
+    };
+    Ok(point3_value("align", key, v)?.map(|q| Place { p: q.xy(), z: given.then_some(q.z) }))
 }
 
 pub(super) fn run_align(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
-    let s1 = point_req("align", p, "s1")?;
-    let d1 = point_req("align", p, "d1")?;
-    let pair2 = point_param(p, "s2").zip(point_param(p, "d2"));
-    let m = align_matrix(s1, d1, pair2, bool_or(p, "scale", false));
-    let r = crate::cmd::modify::transform_entities(s, &hs, &m, false)?;
-    Ok(json!({ "handles": r.iter().map(|h| h.hex()).collect::<Vec<_>>(), "skipped": crate::cmd::modify::skipped_json(s, &hs) }))
+    let point = |key: &str| p.get(key).map_or(Ok(None), |v| place_param(key, v));
+    let required = |key: &str| point(key)?.ok_or_else(|| bad("align", format!("`{key}` ([x, y] or [x, y, z]) is required")));
+    let (s1, d1) = (required("s1")?, required("d1")?);
+    let a = alignment(s1, d1, point("s2")?.zip(point("d2")?), bool_or(p, "scale", false))?;
+    let (done, kept) = align(s, &hs, &a)?;
+    let hex = |hs: &[Handle]| hs.iter().map(|h| h.hex()).collect::<Vec<_>>();
+    Ok(json!({ "handles": hex(&done), "skipped": crate::cmd::modify::skipped_json(s, &hs), "height_kept": hex(&kept) }))
 }
 
 #[derive(Default)]
 pub(super) struct AlignM {
     sel: SelectPhase,
     objs: Vec<Handle>,
-    pts: Vec<Vec2>,
+    /// Source and destination points in turn, with their heights ([`Session::point_height`]).
+    pts: Vec<Place>,
+    /// The last point given was refused as tilting the objects.
+    refused: bool,
     ask_scale: bool,
 }
 
@@ -44,8 +122,7 @@ impl AlignM {
     fn finish(&self, s: &mut Session, scale: bool) -> Result<Step> {
         let (Some(s1), Some(d1)) = (self.pts.first().copied(), self.pts.get(1).copied()) else { return Ok(Step::Cancel) };
         let pair2 = self.pts.get(2).copied().zip(self.pts.get(3).copied());
-        let m = align_matrix(s1, d1, pair2, scale);
-        crate::cmd::modify::transform_entities(s, &self.objs, &m, false)?;
+        align(s, &self.objs, &alignment(s1, d1, pair2, scale)?)?;
         s.set_selection(Vec::new());
         Ok(Step::Done)
     }
@@ -71,9 +148,9 @@ impl Interactive for AlignM {
         }
         match self.pts.len() {
             0 => Prompt::new("Specify first source point", Accept::POINT),
-            1 => Prompt::new("Specify first destination point", Accept::POINT).base_opt(self.pts.first().copied()),
+            1 => Prompt::new("Specify first destination point", Accept::POINT).base_opt(self.pts.first().map(|q| q.p)),
             2 => Prompt::new("Specify second source point", Accept::POINT),
-            3 => Prompt::new("Specify second destination point", Accept::POINT).base_opt(self.pts.get(2).copied()),
+            3 => Prompt::new("Specify second destination point", Accept::POINT).base_opt(self.pts.get(2).map(|q| q.p)),
             _ => Prompt::new("Specify third source point or <continue>", Accept::POINT),
         }
     }
@@ -94,7 +171,14 @@ impl Interactive for AlignM {
         }
         match i {
             Input::Point(p) => {
+                let p = Place { p, z: s.point_height() };
                 if self.pts.len() < 4 {
+                    if let [s1, d1, s2] = self.pts[..] {
+                        // Refused here, the prompt asks for another destination point.
+                        self.refused = true;
+                        alignment(s1, d1, Some((s2, p)), false)?;
+                        self.refused = false;
+                    }
                     self.pts.push(p);
                 } else {
                     s.echo("Third pair ignored (2D align).");
@@ -107,6 +191,8 @@ impl Interactive for AlignM {
                     self.ask_scale = true;
                     Ok(Step::Continue)
                 }
+                // The first pair alone is not what was asked for.
+                3 if self.refused => Ok(Step::Cancel),
                 2 | 3 => {
                     self.pts.truncate(2);
                     self.finish(s, false)
@@ -118,8 +204,7 @@ impl Interactive for AlignM {
     }
     fn preview(&self, _s: &Session, c: Vec2) -> Vec<EntityKind> {
         match self.pts.as_slice() {
-            [a] => vec![line(*a, c)],
-            [_, _, a] => vec![line(*a, c)],
+            [a] | [_, _, a] => vec![line(a.p, c)],
             _ => Vec::new(),
         }
     }
