@@ -400,6 +400,7 @@ pub const NO_FILES: &[&str] = &[
     "layout.list",
     "mview",
     "mview.polygonal",
+    "alignspace",
     "vpclip",
     "vports",
     "vports.1",
