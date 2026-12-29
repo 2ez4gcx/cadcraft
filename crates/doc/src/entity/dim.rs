@@ -1,7 +1,7 @@
 use super::block::Insert;
 use super::common::Handle;
 use super::text::MText;
-use super::{Deserialize, GSpline, Serialize, Vec2, Vec3, one, standard, yes};
+use super::{Deserialize, GSpline, Mat3, Serialize, Vec2, Vec3, one, standard, yes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,10 +15,39 @@ pub enum DimKind {
     Angular3P,
     Diameter,
     Radius,
+    /// The distance of `p13` from the datum `defpt` along the X axis (`x_type`) or the Y axis of
+    /// the UCS it was placed in, whose X axis runs at `rotation` (radians) in the world.
     Ordinate {
         x_type: bool,
+        #[serde(default)]
+        rotation: f64,
     },
     ArcLength,
+}
+
+impl DimKind {
+    /// Unequal scales can turn the two axes by different amounts. Transform the
+    /// measured one, then recover the stored X direction, accounting for reflections.
+    pub fn transform_ordinate_axis(&mut self, m: &Mat3) {
+        let Self::Ordinate { x_type, rotation } = self else { return };
+        let x = Vec2::from_angle(*rotation);
+        let mut transformed_x = if *x_type {
+            m.apply_vec(x)
+        } else {
+            let y = m.apply_vec(x.perp());
+            if m.is_mirroring() { y.perp() } else { -y.perp() }
+        };
+        // A nested zero scale or edge-on projection can leave roundoff in both
+        // the measured axis and the determinant. Recover the turn from the other
+        // axis well below SCALE XY's minimum ratio (1e-6 / 1e6).
+        let fallback = if *x_type { -m.apply_vec(x.perp()).perp() } else { m.apply_vec(x) };
+        if transformed_x.len() <= 1e-14 * fallback.len() {
+            transformed_x = fallback;
+        }
+        if transformed_x != Vec2::ZERO {
+            *rotation = transformed_x.angle();
+        }
+    }
 }
 
 /// A dimension. Definition points follow DXF: `defpt` (10: dimension line point),
