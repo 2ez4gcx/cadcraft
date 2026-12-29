@@ -606,6 +606,7 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                 }
                 egui::Event::Key { key: Key::Escape, pressed: true, .. } => {
                     app.cmd.options = None;
+                    app.canvas.esc_cancelled = true;
                     continue;
                 }
                 egui::Event::Key { key: Key::ArrowUp, pressed: true, modifiers, .. } if !modifiers.any() => {
@@ -659,7 +660,7 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                 // Asked at the key: an Enter before it in the same pass can open a dialog that reads Esc.
                 Key::Escape => {
                     let reaches = esc_reaches_open(app, ctx);
-                    escape_with(app, reaches);
+                    app.canvas.esc_cancelled |= escape_with(app, reaches);
                 }
                 Key::Backspace => {
                     let press = KeyPress { repeat, plain: !(modifiers.alt || modifiers.ctrl || modifiers.command) };
@@ -786,21 +787,22 @@ fn nothing_else(app: &CadApp) -> bool {
 /// nothing focused, Esc is the window's cancel, given once per press (never for key repeats).
 pub(crate) fn start_page_escape(app: &mut CadApp, ctx: &egui::Context) {
     if crate::framework::window_cancel_pending(ctx) && esc_reaches_open(app, ctx) {
-        app.cancel_opening();
+        app.canvas.esc_cancelled |= app.cancel_opening();
     }
 }
 
 /// [`escape`]; with `may_cancel_open` false (an Esc a dialog, menu or popup also reads) it leaves
-/// the drawings being opened alone.
-fn escape_with(app: &mut CadApp, may_cancel_open: bool) {
-    let only_the_opens = may_cancel_open && nothing_else(app);
-    if only_the_opens && app.cancel_opening() {
-        return;
+/// the drawings being opened alone. Returns whether there was anything to cancel.
+fn escape_with(app: &mut CadApp, may_cancel_open: bool) -> bool {
+    let nothing_else = nothing_else(app);
+    if may_cancel_open && nothing_else && app.cancel_opening() {
+        return true;
     }
     app.paste.cancel();
     app.cmd.clear_entry();
     app.cmd.preedit.clear();
     app.session.cancel();
+    !nothing_else
 }
 
 pub fn submit(app: &mut CadApp) {

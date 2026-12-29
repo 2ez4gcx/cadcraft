@@ -206,6 +206,9 @@ pub struct CanvasState {
     /// This pass's Esc closed the selection cycling list or a list grip's choices. Both close
     /// before the command line reads the key, so it can't see them open (#3830).
     pub(crate) esc_used: bool,
+    /// The command line had something to cancel with this pass's Esc, so a window over the drawing
+    /// that closes on Esc leaves this one alone.
+    pub(crate) esc_cancelled: bool,
     /// Explicit zoom on the next canvas paint. File opens keep their own fits
     /// on the drawing so another tab can't consume them.
     pub zoom_pending: bool,
@@ -780,6 +783,8 @@ fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, 
     let on_menu = frame.on_menu;
     let hover_pos = frame.hover_pos;
     let view = frame.view;
+    // The colours chosen for the snap marker and the tracking lines are model space's: over a sheet they stay the theme's.
+    let marks = if sheet.is_some() { Tokens::of(crate::theme::active()) } else { t };
     // Acquired tracking points and the polar / tracking paths under the cursor.
     if let Some(cursor) = app.canvas.cursor {
         if let Some((from, to)) = app.session.tracking_run(cursor)
@@ -787,12 +792,13 @@ fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, 
         {
             // Clipped first: every dot of the line is made, on screen or not, and the last tracking
             // point can be any distance away.
-            painter.extend(Shape::dotted_line(&[xf.to_screen(from), xf.to_screen(to)], t.snap, 6.0, 1.0));
+            painter.extend(Shape::dotted_line(&[xf.to_screen(from), xf.to_screen(to)], marks.track, 6.0, 1.0));
         }
-        draw_tracking(painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0, app.session.input_ucs().rotation());
+        let ucs = app.session.input_ucs().rotation();
+        draw_tracking(painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0, ucs, marks.track);
     }
     if let (Some(hit), Some(_)) = (app.canvas.snap, app.canvas.cursor) {
-        draw_snap_marker(painter, xf.to_screen(hit.point), &hit);
+        draw_snap_marker(painter, xf.to_screen(hit.point), &hit, marks.snap);
     }
     draw_tiles(app, ui, tiles);
     // UCS icon, ViewCube and viewport label.
@@ -942,7 +948,7 @@ impl AidSurface {
     pub fn paint(&self, painter: &egui::Painter, t: &Tokens, mut draw: impl FnMut(&egui::Painter, (Color32, Color32))) {
         let Some(paper) = self.paper else { return draw(painter, t.aids_over(self.model)) };
         for (region, on_sheet) in Self::regions(painter.clip_rect(), paper) {
-            let ink = if on_sheet { t.aids_over(t.paper) } else { Tokens::aids_over_sheet_surround() };
+            let ink = if on_sheet { t.aids_over(t.paper) } else { Tokens::aids_over_surround(t.layout_bg) };
             draw(&painter.with_clip_rect(region), ink);
         }
     }
@@ -1798,10 +1804,11 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
     }));
     ensure_list(app, &xf_paper, &views, ui.ctx());
     let sheet = app.canvas.list.as_ref().and_then(|l| l.sheet);
-    let surround = crate::theme::SHEET_SURROUND;
+    // Around the sheet on a layout tab (Options ▸ Display ▸ Colors...).
+    let surround = t.layout_bg;
     let (bg, paper_rect) = match sheet {
         Some(sh) => {
-            // Paper space: grey surround, the sheet with a shadow, the printable area dashed.
+            // Paper space: the surround, the sheet with a shadow, the printable area dashed.
             painter.rect_filled(rect, 0.0, surround);
             let a = xf_paper.to_screen(Vec2::new(0.0, sh.size.y));
             let b = xf_paper.to_screen(Vec2::new(sh.size.x, 0.0));

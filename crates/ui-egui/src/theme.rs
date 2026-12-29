@@ -127,6 +127,10 @@ pub struct Tokens {
     pub crosshair: Color32,
     /// The sheet of paper on a layout tab.
     pub paper: Color32,
+    /// Around the sheet on a layout tab.
+    pub layout_bg: Color32,
+    /// Polar and object snap tracking paths and acquired points (AutoTrack vectors).
+    pub track: Color32,
 }
 
 impl Tokens {
@@ -176,6 +180,8 @@ impl Tokens {
         warn: Color32::from_rgb(0xff, 0xd0, 0x80),
         crosshair: Color32::from_rgb(0xe8, 0xe8, 0xe8),
         paper: Color32::WHITE,
+        layout_bg: SHEET_SURROUND,
+        track: Color32::from_rgb(0x2f, 0xd0, 0x62),
     };
 
     /// Light grey chrome with dark text. The drawing-area colours (canvas, grid, axes, selection,
@@ -243,6 +249,18 @@ impl Tokens {
         (Color32::WHITE, mix(SHEET_SURROUND, Color32::WHITE, 0.75))
     }
 
+    /// The ink and the fainter ink for graphics aids over the colour `surround` around a layout tab's sheet: the pair
+    /// of the default grey, or over a chosen colour black or white, whichever contrasts more, and a mix of it.
+    pub fn aids_over_surround(surround: Color32) -> (Color32, Color32) {
+        if surround == SHEET_SURROUND {
+            return Self::aids_over_sheet_surround();
+        }
+        // Black and white contrast equally with a linear luminance of about 0.18.
+        let c = egui::Rgba::from(surround);
+        let ink = if 0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b() > 0.18 { Color32::BLACK } else { Color32::WHITE };
+        (ink, mix(surround, ink, 0.8))
+    }
+
     /// These tokens with `bg` as the model-space background: the grid, axes, crosshair and the
     /// lines drawn on the drawing area are recomputed to stay visible on it.
     pub fn with_model_background(self, bg: Color32) -> Tokens {
@@ -261,7 +279,7 @@ impl Tokens {
     }
 }
 
-/// The grey a layout tab paints around its sheet.
+/// The grey a layout tab paints around its sheet unless the user chose another colour.
 pub(crate) const SHEET_SURROUND: Color32 = Color32::from_rgb(0x50, 0x57, 0x63);
 
 /// The thin crosshair and pickbox contrast with the surface under their centre.
@@ -269,8 +287,8 @@ pub(crate) fn crosshair_color(background: Color32) -> Color32 {
     if luminance(background) > 0.5 { Color32::from_rgb(0x20, 0x20, 0x20) } else { Tokens::DARK.crosshair }
 }
 
-/// The user's drawing-area preferences (Options ▸ Display and Drafting); `None` keeps the theme's
-/// colour.
+/// The user's drawing-area preferences (Options ▸ Display and Drafting, and the Drawing Window
+/// Colors dialog); `None` keeps the theme's colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Canvas {
     pub model: Option<Color32>,
@@ -279,6 +297,14 @@ pub struct Canvas {
     pub snap_marker: f32,
     /// The colour selected objects are highlighted in.
     pub selection: Option<Color32>,
+    /// Model space: the crosshair, grid lines, AutoSnap marker and AutoTrack vector.
+    pub crosshair: Option<Color32>,
+    pub grid_major: Option<Color32>,
+    pub grid_minor: Option<Color32>,
+    pub snap: Option<Color32>,
+    pub track: Option<Color32>,
+    /// Layouts: around the sheet.
+    pub layout_bg: Option<Color32>,
 }
 
 /// How opaque [`Tokens::selection_faded`] is next to the selection colour.
@@ -289,7 +315,18 @@ pub const SNAP_MARKER: f32 = 11.0;
 
 impl Default for Canvas {
     fn default() -> Self {
-        Canvas { model: None, paper: None, snap_marker: SNAP_MARKER, selection: None }
+        Canvas {
+            model: None,
+            paper: None,
+            snap_marker: SNAP_MARKER,
+            selection: None,
+            crosshair: None,
+            grid_major: None,
+            grid_minor: None,
+            snap: None,
+            track: None,
+            layout_bg: None,
+        }
     }
 }
 
@@ -303,7 +340,18 @@ impl Canvas {
             Some(c) => (c, c.gamma_multiply(SELECTION_FADE)),
             None => (t.selection, t.selection_faded),
         };
-        Tokens { paper: self.paper.unwrap_or(t.paper), selection, selection_faded, ..t }
+        Tokens {
+            paper: self.paper.unwrap_or(t.paper),
+            selection,
+            selection_faded,
+            crosshair: self.crosshair.unwrap_or(t.crosshair),
+            grid_major: self.grid_major.unwrap_or(t.grid_major),
+            grid_minor: self.grid_minor.unwrap_or(t.grid_minor),
+            snap: self.snap.unwrap_or(t.snap),
+            track: self.track.unwrap_or(t.track),
+            layout_bg: self.layout_bg.unwrap_or(t.layout_bg),
+            ..t
+        }
     }
 }
 
@@ -1504,6 +1552,18 @@ mod tests {
                 assert!(ratio >= 3.0, "{name} theme over the sheet surround: {inkname} is {ratio:.2}:1");
             }
             assert!(contrast(ink, super::SHEET_SURROUND) > contrast(faint, super::SHEET_SURROUND));
+        }
+    }
+
+    /// The colour around a layout's sheet can be any (Options ▸ Display ▸ Colors...), mid-greys included.
+    #[test]
+    fn drawing_area_aids_keep_graphic_contrast_on_any_chosen_surround() {
+        let steps = || (0..=255u8).step_by(15);
+        for (r, g, b) in steps().flat_map(|r| steps().flat_map(move |g| steps().map(move |b| (r, g, b)))) {
+            let surround = egui::Color32::from_rgb(r, g, b);
+            let (ink, faint) = super::Tokens::aids_over_surround(surround);
+            let (strong, weak) = (contrast(ink, surround), contrast(faint, surround));
+            assert!(weak >= 3.0 && strong > weak, "over {surround:?}: ink {strong:.2}:1, faint {weak:.2}:1");
         }
     }
 
