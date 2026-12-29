@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::machines::SelectRun;
 use super::{CommandSpec, bad, bool_or, ok, str_param, targets};
 
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -446,13 +446,24 @@ fn run_delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `layer.delete` but for [`forget_in_copies`], which a caller deleting many layers does once.
 pub(crate) fn delete(s: &mut Session, name: &str) -> Result<()> {
-    let d = s.doc_mut()?;
-    if name == "0" || name.eq_ignore_ascii_case("Defpoints") || d.header.str("CLAYER", "0").eq_ignore_ascii_case(name) {
-        return Err(bad("layer.delete", "cannot delete layer 0, Defpoints or the current layer"));
+    // Read only until nothing is left to refuse: `doc_mut` alone records an undo step.
+    let d = s.doc()?;
+    // A refusal is a sentence the Layer Properties Manager shows as it is (#2860), so it names
+    // the layer and the reason, not the command and its parameters.
+    let refuse = |why: &str| Err(EngineError::Other(format!("Layer \"{name}\" was not deleted: {why}.")));
+    if name == "0" {
+        return refuse("layer 0 can't be deleted");
+    }
+    if name.eq_ignore_ascii_case("Defpoints") {
+        return refuse("the Defpoints layer can't be deleted");
+    }
+    if d.header.str("CLAYER", "0").eq_ignore_ascii_case(name) {
+        return refuse("it is the current layer");
     }
     if used_layers(d).contains(&name.to_ascii_lowercase()) {
-        return Err(bad("layer.delete", "layer has objects on it"));
+        return refuse("it has objects on it");
     }
+    let d = s.doc_mut()?;
     d.layers.retain(|l| !l.name.eq_ignore_ascii_case(name));
     merge::forget_in_viewports(d, &std::collections::HashSet::from([name.to_ascii_lowercase()]));
     Ok(())
@@ -1219,8 +1230,21 @@ mod tests {
         s.execute("block", &json!({ "name": "B", "base": [0, 0], "handles": [l], "keep": "delete" })).unwrap();
         s.execute("layer.current", &json!({ "name": "0" })).unwrap();
         s.execute("insert", &json!({ "name": "B", "at": [5, 5] })).unwrap();
-        assert!(s.execute("layer.delete", &json!({ "name": "A" })).is_err());
+        let e = s.execute("layer.delete", &json!({ "name": "A" })).unwrap_err();
+        assert_eq!(e.to_string(), "Layer \"A\" was not deleted: it has objects on it.");
         s.execute("purge", &json!({})).unwrap();
+        assert!(s.doc().unwrap().layer("A").is_some());
+    }
+
+    /// #2860: each refusal names the layer and says why, as the Layer Properties Manager shows it.
+    #[test]
+    fn delete_says_which_layer_was_kept_and_why() {
+        let mut s = Session::new();
+        s.execute("layer.new", &json!({ "name": "A", "current": true })).unwrap();
+        let why = |s: &mut Session, name: &str| s.execute("layer.delete", &json!({ "name": name })).unwrap_err().to_string();
+        assert_eq!(why(&mut s, "0"), "Layer \"0\" was not deleted: layer 0 can't be deleted.");
+        assert_eq!(why(&mut s, "defpoints"), "Layer \"defpoints\" was not deleted: the Defpoints layer can't be deleted.");
+        assert_eq!(why(&mut s, "a"), "Layer \"a\" was not deleted: it is the current layer.");
         assert!(s.doc().unwrap().layer("A").is_some());
     }
 
@@ -1307,6 +1331,24 @@ mod tests {
         });
         assert_eq!(linetype.as_deref(), Some("DASH2"));
         assert_eq!(d.proxy_linetypes, ["Continuous", "DASH2", "HIDDEN"]);
+    }
+
+    /// A refused delete changes nothing: it records no undo step, so what was undone can still
+    /// be redone.
+    #[test]
+    fn a_refused_delete_keeps_redo() {
+        let mut s = Session::new();
+        s.execute("layer.new", &json!({ "name": "A", "current": true })).unwrap();
+        s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+        s.execute("layer.current", &json!({ "name": "0" })).unwrap();
+        s.execute("line", &json!({ "points": [[0, 5], [10, 5]] })).unwrap();
+        s.execute("undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().model.len(), 1);
+        for name in ["A", "0", "Defpoints"] {
+            s.execute("layer.delete", &json!({ "name": name })).unwrap_err();
+        }
+        s.execute("redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().model.len(), 2);
     }
 
     #[test]
