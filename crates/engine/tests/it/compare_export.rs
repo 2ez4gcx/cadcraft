@@ -107,6 +107,25 @@ const GREEN: Color = Color::True(Rgb(0x4c, 0xd9, 0x7b));
 const RED: Color = Color::True(Rgb(0xff, 0x5c, 0x5c));
 const GRAY: Color = Color::Index(8);
 
+/// XDATA group 1003 names a layer. A damaged drawing can name one it lacks: the export makes that
+/// layer, unless no layer can have the name.
+#[test]
+fn a_layer_is_made_for_an_xdata_reference_only_when_a_layer_can_have_the_name() {
+    let mut s = compared();
+    let line = s.doc().unwrap().model.iter().find(|e| e.kind.type_name() == "Line").unwrap().handle;
+    s.doc_mut().unwrap().ensure_layer("Étage");
+    let xdata = [(1001, "DEMOAPP"), (1003, "a/b"), (1003, "Edge "), (1003, "Missing"), (1003, "étage")];
+    let xdata: Vec<RawTag> = xdata.iter().map(|(code, value)| RawTag { code: *code, value: (*value).into() }).collect();
+    s.doc_mut().unwrap().modify_entity(line, |e| e.common.xdata = xdata).unwrap();
+    s.execute("compareexport", &json!({})).unwrap();
+    let d = s.doc().unwrap();
+    assert!(d.layer("Missing").is_some());
+    assert!(d.layer("a/b").is_none() && d.layer("Edge ").is_none(), "{:?}", d.layers.iter().map(|l| &l.name).collect::<Vec<_>>());
+    assert!(d.layer("Étage").is_some() && d.layer("étage").is_none(), "no second spelling of one name");
+    let named = |value: &str| d.model.iter().flat_map(|e| &e.common.xdata).filter(|t| t.code == 1003 && t.value == value).count();
+    assert!(named("Étage") > 0 && named("étage") == 0, "the copies name the layer as it is spelled");
+}
+
 #[test]
 fn exports_both_drawings_as_colored_groups_in_a_new_drawing() {
     let mut s = compared();

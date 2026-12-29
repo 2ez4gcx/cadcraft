@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cadcraft_doc::color::{Color, Rgb};
-use cadcraft_doc::{Block, CellStyle, DimStyle, Drawing, Entity, EntityKind, EntityStore, Group, Handle, Layer, MAX_BLOCK_DEPTH, TableStyle};
+use cadcraft_doc::{
+    Block, CellStyle, DimStyle, Drawing, Entity, EntityKind, EntityStore, Group, Handle, Layer, MAX_BLOCK_DEPTH, TableStyle, name_key,
+};
 use serde_json::{Value, json};
 
 use super::super::super::{CommandSpec, bad};
@@ -256,6 +258,9 @@ fn snapshot(cur: &Drawing, other: &Drawing, c: &Comparison, folders: &Folders) -
     let (compared, compared_members) = add_group(&mut d, "COMPARE_COMPARED", &there, Some((other, &renames)), folders.there.as_deref(), &mut tinted);
     let (current, current_members) = add_group(&mut d, "COMPARE_CURRENT", &here, None, folders.here.as_deref(), &mut tinted);
     remap_xdata(&mut d, &compared_members, &current_members, &tinted);
+    // A layer one drawing spells otherwise than the other: the copies take the name it has here.
+    let named = d.xdata_layers();
+    crate::cmd::layer::respell_xdata_layers(&mut d, named.iter().map(String::as_str));
     let uncolored = tinted.uncolored;
     Ok(Snapshot { drawing: d, current, compared, counts: (here.len(), there.len()), truncated: diff.truncated, blocks_left_out, uncolored })
 }
@@ -297,6 +302,16 @@ fn add_group(
         members.push(h);
     }
     crate::cmd::blocks::roomtag::relink(d, &copies);
+    // The layers XDATA names, after the objects' own, so none is made beside one spelled in letters
+    // of another case. A damaged drawing's XDATA can name a layer no drawing can have.
+    let mut keys: HashSet<String> = d.layers.iter().map(|l| name_key(&l.name)).collect();
+    for (e, _) in objs {
+        for layer in cadcraft_doc::xdata_layer_names(&e.common.xdata).filter(|n| crate::cmd::layer::can_make(n)) {
+            if keys.insert(name_key(layer)) {
+                d.layers.push(Layer::new(layer));
+            }
+        }
+    }
     let name = free_name(name, d.groups.len(), |n| d.groups.iter().any(|g| g.name.eq_ignore_ascii_case(n)));
     if !members.is_empty() {
         d.groups.push(Group { name: name.clone(), description: String::new(), selectable: true, members: members.clone() });

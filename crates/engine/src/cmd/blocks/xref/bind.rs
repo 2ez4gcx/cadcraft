@@ -304,6 +304,8 @@ fn bind_one(d: &mut Drawing, key: &str, insert: Option<&HashMap<String, String>>
             .cloned()
             .or_else(|| (sym == Sym::Linetype && has_prefix(n, &prefix)).then(|| UNDEFINED_LINETYPE.to_string()))
     };
+    // Objects outside the bound blocks can name the renamed layers in their XDATA.
+    d.rename_xdata_layers(|n| get(Sym::Layer, n));
     // The xref's layers that went into a layer the drawing already had, or into another of its own.
     let merged: HashMap<String, String> =
         bound_layers.iter().filter(|(old, _)| !renamed_layers.contains_key(*old)).map(|(old, new)| (old.clone(), new.clone())).collect();
@@ -560,12 +562,18 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
             let used: RefCell<BTreeSet<(Sym, String)>> = RefCell::default();
             for e in b.entities.iter() {
                 let mut e = (**e).clone();
+                // What the object itself is on or uses must be there. A layer only its XDATA
+                // names can be missing, with nothing to bind.
+                let xdata = std::mem::take(&mut e.common.xdata);
                 rename_refs(&mut e, &|s, n| {
                     if dep(n) {
                         used.borrow_mut().insert((s, n.to_string()));
                     }
                     None
                 });
+                for n in cadcraft_doc::xdata_layer_names(&xdata).filter(|n| dep(n) && taken(d, Sym::Layer, n)) {
+                    used.borrow_mut().insert((Sym::Layer, n.to_string()));
+                }
             }
             let mut map: HashMap<(Sym, String), String> = HashMap::new();
             for (s, n) in used.into_inner() {

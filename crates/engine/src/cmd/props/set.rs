@@ -484,6 +484,13 @@ pub(super) fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
             if after.len() > cadcraft_doc::MAX_XDATA_GROUPS {
                 return Err(bad("properties.set", format!("{}: xdata would exceed {} groups", h.hex(), cadcraft_doc::MAX_XDATA_GROUPS)));
             }
+            if let Some(name) = crate::cmd::unusable_xdata_layer(d, &after, &e.common.xdata) {
+                let why = match d.layers.colliding(name) {
+                    Some(other) => format!("but layer \"{}\" already exists", other.name),
+                    None => "which is not a layer name".to_string(),
+                };
+                return Err(bad("properties.set", format!("{}: xdata group 1003 names \"{name}\", {why}", h.hex())));
+            }
         }
     }
     // A multileader's landing length; zero is no landing (#3134).
@@ -568,6 +575,11 @@ pub(super) fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(l) = str_param(p, "layer") {
         d.ensure_layer(l);
     }
+    // What the objects carried before, which keeps its spelling.
+    let had: Vec<cadcraft_doc::RawTag> = match &xd {
+        Some(_) => hs.iter().filter_map(|h| d.entity(*h)).flat_map(|e| e.common.xdata.iter().filter(|t| t.code == 1003).cloned()).collect(),
+        None => Vec::new(),
+    };
     let mut used = Used::new();
     // An object counts as changed when it took one of the keys: one that took none (a key no
     // object of its kind has, or an unusable value) is not reported as changed (#3729).
@@ -619,6 +631,9 @@ pub(super) fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         // No object took a key (nor `layer`, so none was made): the drawing is as it was, and stays
         // the same one, or the call would leave an empty undo step and empty Redo (#4991).
         s.state_mut()?.doc = before;
+    } else {
+        let given: Vec<cadcraft_doc::RawTag> = xd.iter().flatten().flat_map(|(_, groups)| groups.iter().flatten().cloned()).collect();
+        crate::cmd::ensure_xdata_layers(d, &given, &had);
     }
     let ignored: Vec<&str> = p
         .as_object()

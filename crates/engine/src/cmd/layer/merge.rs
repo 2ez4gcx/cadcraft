@@ -334,6 +334,7 @@ pub(super) fn run_laymrg(s: &mut Session, p: &Value) -> Result<Value> {
     for source in &sources {
         d.rename_proxy_layer(source, &target);
     }
+    d.rename_xdata_layers(|n| set.contains(&n.to_ascii_lowercase()).then(|| target.clone()));
     d.layers.retain(|l| !set.contains(&l.name.to_ascii_lowercase()));
     super::forget_in_copies(d, |l| set.contains(&l.to_ascii_lowercase()));
     let mut msg = format!("Merged {} into \"{target}\": {} moved.", quoted(&sources), plural(moved, "object"));
@@ -372,6 +373,7 @@ pub(super) fn run_laydel(s: &mut Session, p: &Value) -> Result<Value> {
     for source in &sources {
         d.rename_proxy_layer(source, "0");
     }
+    d.rename_xdata_layers(|n| set.contains(&n.to_ascii_lowercase()).then(|| "0".to_string()));
     d.layers.retain(|l| !set.contains(&l.name.to_ascii_lowercase()));
     super::forget_in_copies(d, |l| set.contains(&l.to_ascii_lowercase()));
     s.set_selection(Vec::new());

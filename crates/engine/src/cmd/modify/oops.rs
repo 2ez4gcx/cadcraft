@@ -208,6 +208,12 @@ fn restore(d: &mut Drawing, taken: &[Taken], back: &[bool]) -> usize {
             at = next.get(&taken[i].entity.handle).copied();
         }
     }
+    // A layer only XDATA named may have been purged since, one of an object's own or of what a
+    // file kept for it: made again, now that the objects are back (once for them all).
+    let back = taken.iter().zip(back).filter(|(_, back)| **back).map(|(t, _)| t);
+    let xdata: Vec<cadcraft_doc::RawTag> = back.clone().flat_map(|t| t.entity.common.xdata.iter().cloned()).collect();
+    crate::cmd::ensure_xdata_layers(d, &xdata, &[]);
+    crate::cmd::ensure_kept_xdata_layers(d, &back.map(|t| t.entity.handle).collect());
     n
 }
 
