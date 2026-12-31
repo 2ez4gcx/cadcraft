@@ -11,10 +11,10 @@
 /// CADCraft as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon.
 #[cfg(not(target_arch = "wasm32"))]
-pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
+pub const UPDATE_APP: craft::update::app::App = craft::update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.cadcraft.png")),
     accent: Some([0x3e, 0xa6, 0xe8]),
-    ..craft_update::suite::CADCRAFT
+    ..craft::update::suite::CADCRAFT
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -433,9 +433,9 @@ pub struct CadApp {
     /// The panel arrangement the dock shows and the panels' specs ([`docking::LiveDock`]).
     pub(crate) dock: docking::LiveDock,
     /// Who CADCraft is to the framework's dock and dialogs ([`framework`]).
-    framework_host: std::sync::Arc<craft_host::Host>,
+    framework_host: std::sync::Arc<craft::host::Host>,
     /// The framework dialogs CADCraft keeps open (the update dialogs), run after its own UI.
-    pub framework_dialogs: craft_ui::dialog::DialogHost,
+    pub framework_dialogs: craft::ui::dialog::DialogHost,
     /// One synthetic batch has been put into `RawInput` and is waiting for a real `App::ui` call.
     pub(crate) synthetic_injected: bool,
     /// The agent folders in force while input an agent queued (`ui.click`, `ui.key`, `ui.text`…)
@@ -604,7 +604,7 @@ impl CadApp {
             restore_modifiers: None,
             dock: docking::LiveDock::default(),
             framework_host: framework::host(),
-            framework_dialogs: craft_ui::dialog::DialogHost::default(),
+            framework_dialogs: craft::ui::dialog::DialogHost::default(),
             synthetic_injected: false,
             agent_input_roots: None,
             ui_frames: 0,
@@ -1765,7 +1765,7 @@ impl CadApp {
         }
         // `will_rerun` is false on the settled (final) pass of a frame, whether the frame is
         // single-pass or the second pass after a layout discard; a pass that will run again is skipped.
-        if !craft_ui::runtime::frame::will_rerun(&ctx) {
+        if !craft::ui::runtime::frame::will_rerun(&ctx) {
             self.ui_frames = self.ui_frames.saturating_add(1);
             capture::issue(self, &ctx);
         }
@@ -1903,12 +1903,12 @@ impl CadApp {
         updates_ui::show(self, ui.ctx());
         dialogs::show(self, ui.ctx());
         palettes::patterns::prompt_picker(self, ui.ctx());
-        closing::prompt(self, ui.ctx());
-        save_loss::prompt(self, ui.ctx());
-        save_changed::prompt(self, ui.ctx());
+        closing::prompt(self, ui);
+        save_loss::prompt(self, ui);
+        save_changed::prompt(self, ui);
         layout_template::prompt(self, ui.ctx());
         opening::failed_alert(self, ui.ctx());
-        autosave::show(self, ui.ctx());
+        autosave::show(self, ui);
         autosave::gpu_notice(self, ui.ctx());
         autosave::failure_notice(self, ui.ctx());
         self.run_framework_dialogs(ui);
@@ -2088,7 +2088,7 @@ mod tests {
         crate::framework::install_headless(&ctx);
         frame(&mut a, &ctx, None);
         assert_eq!(a.fonts_language, Some("en"));
-        assert!(craft_ui::fonts::on_demand_registered(&ctx).is_empty(), "no on-demand font before drawing non-Latin text");
+        assert!(craft::ui::fonts::on_demand_registered(&ctx).is_empty(), "no on-demand font before drawing non-Latin text");
         let installed_generation = a.fonts_generation;
         if let Some(d) = a.session.docs.first_mut() {
             let mut doc = (*d.doc).clone();
@@ -2099,11 +2099,11 @@ mod tests {
         }
         let name = "도면 레이어";
         let needs_on_demand = ctx.fonts_mut(|f| !f.has_glyphs(&theme::body(), name));
-        let has_hangul = craft_ui::fonts::FontCandidates::files(&craft_ui::fonts::SystemCandidates, "Hang", None).into_iter().any(|p| p.is_file());
+        let has_hangul = craft::ui::fonts::FontCandidates::files(&craft::ui::fonts::SystemCandidates, "Hang", None).into_iter().any(|p| p.is_file());
         if has_hangul {
             assert!(fonts_show(&mut a, &ctx, name), "the layer name shows its characters, not boxes");
             if needs_on_demand {
-                assert!(!craft_ui::fonts::on_demand_registered(&ctx).is_empty(), "drawing the Hangul layer name registers an on-demand font");
+                assert!(!craft::ui::fonts::on_demand_registered(&ctx).is_empty(), "drawing the Hangul layer name registers an on-demand font");
             }
             assert_eq!(a.fonts_generation, installed_generation, "the font stack is not installed again for a name");
         }
@@ -2279,7 +2279,7 @@ mod tests {
     /// same `logic` call included.
     #[test]
     fn an_agents_routine_is_confined_from_the_same_frame_on() {
-        use craft_automation::agents::{AgentLink, AgentSwitch, TOKEN_FILE};
+        use craft::automation::agents::{AgentLink, AgentSwitch, TOKEN_FILE};
         let dir = std::env::temp_dir().join(format!("cadcraft-lisp-same-frame-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let folder = dir.join("agents");
@@ -2296,7 +2296,7 @@ mod tests {
         let path = outside.to_string_lossy().replace('\\', "/");
         let text = format!("(progn (repeat 300000 (setq x 1)) (setq f (open \"{path}\" \"w\")) (if f (close f)) (prompt \"agent-routine-done\"))");
         let agent = std::thread::spawn(move || {
-            craft_automation::client::ControlClient::connect(([127, 0, 0, 1], port).into(), &token)
+            craft::automation::client::ControlClient::connect(([127, 0, 0, 1], port).into(), &token)
                 .map_err(|e| format!("{e:?}"))?
                 .call("cmdline.input", json!({"text": text}))
         });
@@ -2319,7 +2319,7 @@ mod tests {
     /// startup step outside the agent folders. The file it names is in the temp folder, outside them.
     #[test]
     fn an_agents_startup_function_is_held_to_the_agent_folders() {
-        use craft_automation::agents::{AgentLink, AgentSwitch, TOKEN_FILE};
+        use craft::automation::agents::{AgentLink, AgentSwitch, TOKEN_FILE};
         let dir = std::env::temp_dir().join(format!("cadcraft-lisp-startup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let folder = dir.join("agents");
@@ -2342,7 +2342,7 @@ mod tests {
             "new\n(defun S::STARTUP () (setq f (open \"{path}\" \"r\")) (if f (progn (setq got (read-line f)) (close f))) (prompt \"agent-startup-done\"))\n"
         );
         let agent = std::thread::spawn(move || {
-            craft_automation::client::ControlClient::connect(([127, 0, 0, 1], port).into(), &token)
+            craft::automation::client::ControlClient::connect(([127, 0, 0, 1], port).into(), &token)
                 .map_err(|e| format!("{e:?}"))?
                 .call("cmdline.script", json!({"text": text}))
         });
