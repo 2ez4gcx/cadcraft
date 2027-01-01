@@ -175,6 +175,7 @@ fn block_from(s: &mut Session, h: Handle, hs: &[Handle], base: Vec2) -> Result<S
     for mut e in ents {
         e.handle = d.new_handle();
         e.kind.transform(&inv);
+        crate::cmd::hatch::mark_changed_lines(&mut e, &inv);
         b.entities.push(e);
     }
     d.blocks.insert(name.clone(), Arc::new(b));
@@ -286,6 +287,7 @@ fn open_source(s: &mut Session, h: Handle, item: (u32, u32, u32)) -> Result<Vec<
         let mut ne = (**e).clone();
         ne.handle = d.new_handle();
         ne.kind.transform(&m);
+        crate::cmd::hatch::mark_changed_lines(&mut ne, &m);
         out.push(ne.handle);
         d.ensure_layer(&ne.common.layer);
         if let Some(st) = d.space_mut(&space) {
@@ -360,12 +362,15 @@ fn close_source(s: &mut Session, save: bool) -> Result<Value> {
     if nesting(d, &er, &mut Default::default(), 0) + 2 > MAX_BLOCK_DEPTH {
         return Err(other(format!("The objects nest block references too deeply (more than {MAX_BLOCK_DEPTH} levels).")));
     }
+    let source = d.block(&p.source).cloned();
     let d = s.doc_mut()?;
     let name = d.anonymous_block_name("*U");
     let mut nb = Block::new(&name);
     for mut e in ents {
         e.handle = d.new_handle();
         e.kind.transform(&inv);
+        crate::cmd::hatch::mark_changed_lines(&mut e, &inv);
+        crate::cmd::hatch::take_back_lines(&mut e, source.iter().flat_map(|b| b.entities.iter()).map(|o| &**o));
         nb.entities.push(e);
     }
     d.blocks.insert(name.clone(), Arc::new(nb));
