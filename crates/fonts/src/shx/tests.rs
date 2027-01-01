@@ -720,3 +720,46 @@ fn soft_insulation_source_matches_embedded_non_intersecting_shape() {
         }
     }
 }
+
+/// A combining mark the SHX font lacks, from a fallback font that gives it a width of its own with
+/// its ink right of its origin (a font that leaves marks to a shaper), is centred on the letter
+/// before it and adds no width, measured or drawn (#5377).
+#[test]
+fn a_fallback_mark_sits_on_its_shx_letter() {
+    let t = advancing_font(&[(0x6C, 4)]);
+    let mark = crate::ttf::synthetic_face(&[('\u{301}', 1000)]);
+    let marked = crate::ttf::with_fallback_face("cadcraft-spacing-mark", &mark, || {
+        let w = super::text::width(&t, "l\u{301}", 6.0, 1.0);
+        let shaped = super::text::shape(&t, "l\u{301}", 6.0, 1.0, 0.0);
+        assert!((w - shaped.width).abs() < 1e-9, "width {w}, shaped {}", shaped.width);
+        shaped
+    });
+    let letter = units(&t, "l");
+    let accent = cadcraft_geom::Bounds2::from_points(marked.glyphs.iter().flatten().flatten().copied());
+    assert!(!accent.is_empty(), "the mark is drawn from the fallback font");
+    let mid = (accent.min.x + accent.max.x) / 2.0;
+    assert!(mid > 0.0 && mid < letter, "the mark ({accent:?}) is over the letter (0 to {letter})");
+    assert!((marked.width - letter).abs() < 1e-9, "the mark adds no width");
+}
+
+/// A line made right to left by an escaped control is measured as it is drawn, combining mark
+/// from a fallback font included (#5377).
+#[test]
+fn an_escaped_right_to_left_line_is_measured_as_drawn() {
+    let t = advancing_font(&[(0x6C, 4)]);
+    let mark = crate::ttf::synthetic_face(&[('\u{301}', 1000)]);
+    let s = "\\U+202El\\U+0301\\U+202C";
+    let (w, shaped) = crate::ttf::with_fallback_face("cadcraft-spacing-mark", &mark, || {
+        (super::text::width(&t, s, 6.0, 1.0), super::text::shape(&t, s, 6.0, 1.0, 0.0).width)
+    });
+    assert!((w - shaped).abs() < 1e-9, "width {w}, shaped {shaped}");
+}
+
+/// Combining marks with no letter before them have nothing to be drawn on: they are measured
+/// with the widths they are drawn with.
+#[test]
+fn shx_marks_without_a_letter_are_measured_as_drawn() {
+    let t = advancing_font(&[(0x6C, 4)]);
+    let mark = crate::ttf::synthetic_face(&[('\u{301}', 1000)]);
+    crate::ttf::with_fallback_face("cadcraft-spacing-mark", &mark, || units(&t, "\u{301}\u{301}"));
+}

@@ -918,6 +918,24 @@ pub(crate) fn register_static(name: &str, bytes: &'static [u8]) {
     changed();
 }
 
+/// Run `f` with `face` registered under `name` as the only FONTFALLBACK font, then remove it.
+#[cfg(test)]
+pub(crate) fn with_fallback_face<R>(name: &str, face: &Face, f: impl FnOnce() -> R) -> R {
+    let _prefs = PREFS_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    register(name, face.bytes.to_vec());
+    set_fallback_fonts(name);
+    let r = f();
+    set_fallback_fonts("");
+    let mut g = lock();
+    let k = key(name);
+    g.files.remove(&k);
+    g.registered.remove(&k);
+    g.resolved.clear();
+    g.fallback = Fallback::default();
+    changed();
+    r
+}
+
 /// Normalise a style font name ("arial.ttf", "Arial", "ARIALBD.TTF") to a lookup key.
 fn key(name: &str) -> String {
     let n = name.trim().to_ascii_lowercase();
@@ -1623,6 +1641,21 @@ fn advance(g: &GlyphOutline, c: char, h: f64, wf: f64) -> f64 {
     stand_in.unwrap_or(g.advance * h / g.cap * wf)
 }
 
+/// The pen position at which mark glyph `g`, its font units scaled by `scale` and width factor
+/// `wf`, has its ink centred over `base`, the span of the character it is drawn on. A combining
+/// mark takes no width of its own (The Unicode Standard, section 5.13), and one from a fallback
+/// font comes from another font than its letter, so neither its advance nor where its font puts
+/// its ink says where the letter is.
+pub(crate) fn mark_origin_x(g: &GlyphOutline, base: (f64, f64), scale: f64, wf: f64) -> f64 {
+    let mid = (base.0 + base.1) / 2.0;
+    if g.bounds.is_empty() { mid } else { mid - (g.bounds.min.x + g.bounds.max.x) / 2.0 * scale * wf }
+}
+
+/// Whether `c`, drawn as `g`, is a combining mark from a fallback font rather than from `face`.
+fn fallback_mark(face: &Face, g: &GlyphOutline, c: char) -> bool {
+    g.mapped && crate::bidi::is_mark(c) && g.face.as_ref().is_some_and(|f| !f.same(face))
+}
+
 /// The [`crate::TextGlyph`] of a glyph placed like [`place_glyph`] does (its outline index is
 /// set when it is added). `None` for the missing-glyph shape.
 pub(crate) fn text_glyph(g: &GlyphOutline, c: char, x: f64, h: f64, wf: f64, shear: f64) -> Option<crate::TextGlyph> {
@@ -1715,15 +1748,26 @@ pub(crate) fn shape_dir_with(
     // outline, and a short repeated string copies it per occurrence, so cap the total geometry
     // kept in the Shaped result (CWE-400). Advances still accumulate so the width stays sensible.
     let mut points_left: usize = MAX_SHAPED_POINTS;
+    // The span of the last character that took width and isn't itself a mark, which a combining
+    // mark is drawn on.
+    let mut base: Option<(f64, f64)> = None;
     for (c, under, over) in crate::decode_controls(s) {
         if crate::bidi::is_format_control(c) {
             continue;
         }
         let (g, shown) = glyph_or_fallback(face, c, fallback);
+        if let Some(b) = base.filter(|_| fallback_mark(face, &g, c)) {
+            let at = mark_origin_x(&g, b, h / g.cap, wf);
+            if let Some(contours) = place_glyph_budgeted(&g, at, h, wf, shear, &mut points_left) {
+                out.push_glyph(contours, text_glyph(&g, shown, at, h, wf, shear));
+            }
+            continue;
+        }
         if !g.mapped
             && let Some(adv) = crate::draw_stroke_stand_in(&mut out, c, x, h, wf, shear, &mut points_left)
         {
             spans.push((x, x + adv, under, over));
+            base = Some((x, x + adv));
             x += adv;
             continue;
         }
@@ -1735,6 +1779,9 @@ pub(crate) fn shape_dir_with(
         }
         let adv = advance(&g, c, h, wf);
         spans.push((x, x + adv, under, over));
+        if !crate::bidi::is_mark(c) {
+            base = Some((x, x + adv));
+        }
         x += adv;
     }
     out.strokes.extend(crate::decorations(&spans, h));
@@ -1756,11 +1803,19 @@ pub(crate) fn width_with(face: &Face, s: &str, height: f64, width_factor: f64, f
         return Some(sh.width);
     }
     let wf = if width_factor.is_finite() && width_factor.abs() > 1e-6 { width_factor } else { 1.0 };
+    // A combining mark from a fallback font takes no width once there is a base to draw it on: as in
+    // `shape`, a character that isn't a mark, or one the stroke font stands in for.
+    let mut based = false;
     Some(
         crate::decode_controls(s)
             .iter()
             .filter(|(c, _, _)| !crate::bidi::is_format_control(*c))
-            .map(|(c, _, _)| advance(&glyph_or_fallback(face, *c, fallback).0, *c, height, wf))
+            .filter_map(|(c, _, _)| {
+                let g = glyph_or_fallback(face, *c, fallback).0;
+                let rides = based && fallback_mark(face, &g, *c);
+                based |= !crate::bidi::is_mark(*c) || (!g.mapped && crate::stroke_stand_in_advance(*c, height, wf).is_some());
+                (!rides).then(|| advance(&g, *c, height, wf))
+            })
             .sum(),
     )
 }
@@ -2178,6 +2233,55 @@ mod geometry_budget_tests {
         let expected_w = width_with(&fallback_face, "\u{2300}", 10.0, 1.0, &|_| None).expect("measures");
         assert!((shaped.width - expected_w).abs() < 1e-9);
         assert!((width_with(&primary, "%%c", 10.0, 1.0, &fb).expect("measures") - expected_w).abs() < 1e-9);
+    }
+
+    /// A combining mark the text's font lacks, from a fallback font that gives it a width of its
+    /// own with its ink right of its origin (a font that leaves marks to a shaper), is centred on
+    /// the letter before it and adds no width, measured or drawn (#5377).
+    #[test]
+    fn a_fallback_mark_sits_on_its_letter() {
+        let primary = synthetic_face(&[('l', 500)]);
+        let mark = synthetic_face(&[('\u{301}', 1000)]);
+        let fb = |c: char| (c == '\u{301}').then(|| mark.clone());
+        let letter = shape_dir_with(&primary, "l", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+        let marked = shape_dir_with(&primary, "l\u{301}", 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+        let accent = marked.glyphs.get(1).map(|g| Bounds2::from_points(g.iter().flatten().copied())).unwrap_or_default();
+        assert!(!accent.is_empty(), "the mark is drawn");
+        let mid = (accent.min.x + accent.max.x) / 2.0;
+        assert!(mid > 0.0 && mid < letter.width, "the mark ({accent:?}) is over the letter (0 to {})", letter.width);
+        assert!((marked.width - letter.width).abs() < 1e-9, "the mark adds no width");
+        assert!((width_with(&primary, "l\u{301}", 10.0, 1.0, &fb).expect("measures") - marked.width).abs() < 1e-9);
+    }
+
+    /// A combining mark from a fallback font after one the text's font draws with no width is
+    /// still drawn on the letter, not on that mark (#5377).
+    #[test]
+    fn a_fallback_mark_after_a_native_mark_sits_on_the_letter() {
+        let primary = synthetic_face(&[('l', 500), ('\u{323}', 0)]);
+        let mark = synthetic_face(&[('\u{301}', 1000)]);
+        let fb = |c: char| (c == '\u{301}').then(|| mark.clone());
+        let accent = |s: &str| {
+            let sh = shape_dir_with(&primary, s, 10.0, 1.0, 0.0, None, &fb).expect("shapes");
+            sh.glyphs.last().map(|g| Bounds2::from_points(g.iter().flatten().copied())).unwrap_or_default()
+        };
+        let (alone, after) = (accent("l\u{301}"), accent("l\u{323}\u{301}"));
+        assert!(!alone.is_empty() && !after.is_empty(), "the mark is drawn");
+        let mid = |b: Bounds2| (b.min.x + b.max.x) / 2.0;
+        assert!((mid(after) - mid(alone)).abs() < 1e-9, "the mark ({after:?}) moved from where it sits on the letter alone ({alone:?})");
+    }
+
+    /// Combining marks with no letter before them have nothing to be drawn on: they are measured
+    /// with the widths they are drawn with.
+    #[test]
+    fn marks_without_a_letter_are_measured_as_drawn() {
+        let primary = synthetic_face(&[('l', 500), ('\u{323}', 300)]);
+        let mark = synthetic_face(&[('\u{301}', 1000)]);
+        let fb = |c: char| (c == '\u{301}').then(|| mark.clone());
+        for s in ["\u{301}\u{301}", "\u{323}\u{301}"] {
+            let shaped = shape_dir_with(&primary, s, 10.0, 1.0, 0.0, None, &fb).expect("shapes").width;
+            let measured = width_with(&primary, s, 10.0, 1.0, &fb).expect("measures");
+            assert!((measured - shaped).abs() < 1e-9, "{s:?}: width {measured}, shaped {shaped}");
+        }
     }
 
     #[test]
