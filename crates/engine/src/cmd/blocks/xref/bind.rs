@@ -464,6 +464,7 @@ fn bind_one(
                 let mut e = (**e).clone();
                 // Loaded objects keep source links for REFEDIT. Once bound they are host objects.
                 roomtag::cut(&mut e);
+                e.kind.forget_view_viewport();
                 rename_refs(&mut e, &get);
                 store.push(e);
             }
@@ -711,6 +712,7 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize, copied: &mut Ha
                 .map(|e| {
                     let mut e = (**e).clone();
                     roomtag::cut(&mut e);
+                    e.kind.forget_view_viewport();
                     rename_refs(&mut e, &get);
                     e
                 })
