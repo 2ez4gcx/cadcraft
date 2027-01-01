@@ -50,7 +50,8 @@ mod xdata;
 
 pub use xdata::{
     MAX_XDATA_APP_NAME, MAX_XDATA_CHUNK, MAX_XDATA_GROUPS, MAX_XDATA_STRING, RESERVED_XDATA_APPS, XdataError, check_xdata_app_name,
-    check_xdata_groups, is_model_xdata, is_model_xdata_app, is_reserved_xdata_app, is_xdata_group, set_xdata_app, xdata_apps, xdata_of,
+    check_xdata_groups, is_model_xdata, is_model_xdata_app, is_reserved_xdata_app, is_xdata_group, scale_xdata_heights, set_xdata_app,
+    transform_xdata, transform_xdata_back, xdata_apps, xdata_of,
 };
 
 pub use block::{Attrib, AttribModes, AttribProps, Insert, MultilineAttrib, TagKey, mtext_literal};
@@ -517,9 +518,9 @@ impl EntityKind {
     }
 
     /// Whether [`EntityKind::transform`] moves this object. A proxy or other object kept only as
-    /// its file tags (`Unknown`) is left as it is, except an OLE frame.
+    /// its file tags (`Unknown`) is left as it is, except an OLE frame with its corners.
     pub fn transforms(&self) -> bool {
-        !matches!(self, EntityKind::Unknown(u) if !u.is_ole_frame())
+        !matches!(self, EntityKind::Unknown(u) if !u.is_ole_frame() || crate::ole_frame(&u.tags).is_none())
     }
 
     /// Scale every height of the object by `f` about the height `base_z`: the Z of its points,
