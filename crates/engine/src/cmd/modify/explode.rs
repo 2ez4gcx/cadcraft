@@ -144,8 +144,8 @@ fn referred_names(d: &cadcraft_doc::Drawing) -> HashSet<String> {
             EntityKind::Leader(l) => leader_override_arrows(l).collect(),
             _ => Vec::new(),
         };
-        // A dimension kept as read is saved with the name of its block.
-        let kept = if let EntityKind::Unknown(u) = &e.kind { u.dimension_block().map(str::to_string) } else { None };
+        // A dimension or drawing view kept as read is saved with the name of its block.
+        let kept = if let EntityKind::Unknown(u) = &e.kind { u.drawn_block().map(str::to_string) } else { None };
         names.extend(crate::cmd::blocks::referenced_block(e).into_iter().chain(kept).chain(arrows).map(|n| n.to_ascii_uppercase()));
     }
     names.retain(|n| n.starts_with("*E"));
@@ -165,6 +165,28 @@ fn block_objects<'a>(d: &cadcraft_doc::Drawing, e: &Entity, blk: &'a cadcraft_do
         Some(items) => items.into_iter().map(Cow::Owned).collect(),
         None => blk.entities.iter().map(|be| Cow::Borrowed(&**be)).collect(),
     }
+}
+
+/// Whether exploding reference `e` would move a drawing view of its block, which can't be moved:
+/// such a reference stays whole (#5428). For an associative array that is also so when an item of
+/// it, which EXPLODE replaces by the objects of the source block, moves a view of that block, or
+/// when the array reference itself is moved and the source block holds a view.
+fn moves_a_view(d: &cadcraft_doc::Drawing, e: &Entity) -> bool {
+    let EntityKind::Insert(ins) = &e.kind else { return false };
+    let Some(blk) = d.block(&ins.block) else { return false };
+    let moved = |m: &Mat3| [m.a - 1.0, m.b, m.c, m.d - 1.0, m.e, m.f].iter().any(|v| v.abs() > 1e-9);
+    let holds_view = |b: &cadcraft_doc::Block| b.entities.iter().any(|be| matches!(&be.kind, EntityKind::Unknown(u) if u.is_view_reference()));
+    let outer = moved(&ins.transform(blk.base.xy()));
+    if outer && holds_view(blk) {
+        return true;
+    }
+    let Some(p) = d.array_params(e) else { return false };
+    blk.entities.iter().any(|item| match &item.kind {
+        EntityKind::Insert(i) if i.block.eq_ignore_ascii_case(&p.source) => {
+            d.block(&i.block).is_some_and(|b| holds_view(b) && (outer || moved(&i.transform(b.base.xy()))))
+        }
+        _ => false,
+    })
 }
 
 /// Whether reference `e` draws nothing but references that it skews.
@@ -236,6 +258,9 @@ fn explode_block_ref(d: &cadcraft_doc::Drawing, e: &Entity, ins: &cadcraft_doc::
         return None;
     }
     let blk = d.block(&ins.block)?;
+    if moves_a_view(d, e) {
+        return None;
+    }
     let m = ins.transform(blk.base.xy());
     let stretched = m.similarity_scale().is_none();
     let mut out = Vec::new();
@@ -254,7 +279,11 @@ fn explode_block_ref(d: &cadcraft_doc::Drawing, e: &Entity, ins: &cadcraft_doc::
         kept = false;
         let mut pieces = stretched.then(|| stretched_pieces(&be, &m)).flatten().unwrap_or_else(|| {
             let mut ne = (*be).clone();
+            if let EntityKind::Hatch(h) = &mut ne.kind {
+                h.keep_lines_for(d, &m);
+            }
             ne.kind.transform(&m);
+            crate::cmd::hatch::mark_changed_lines(&mut ne, &m);
             vec![ne]
         });
         for ne in &mut pieces {
@@ -263,6 +292,10 @@ fn explode_block_ref(d: &cadcraft_doc::Drawing, e: &Entity, ins: &cadcraft_doc::
                 crate::cmd::array::by_block(e, ne);
             }
             inherit_from_reference(d, e, ne, is_proxy_block(blk));
+            // Out of an xref, a view would name a viewport of that file.
+            if blk.from_xref() {
+                ne.kind.forget_view_viewport();
+            }
         }
         out.append(&mut pieces);
     }
@@ -312,32 +345,45 @@ fn inherit_from_reference(d: &cadcraft_doc::Drawing, reference: &Entity, piece: 
     }
 }
 
-fn explode_mtext(e: &Entity, m: &cadcraft_doc::MText) -> Vec<Entity> {
-    cadcraft_fonts::plain_mtext(&m.contents)
-        .split('\n')
-        .enumerate()
-        .map(|(i, l)| {
-            let at = m.insert.xy() + Vec2::from_angle(m.rotation - std::f64::consts::FRAC_PI_2) * (m.height * (1.0 + 5.0 / 3.0 * i as f64));
-            Entity {
-                handle: Handle(0),
-                common: e.common.clone(),
-                kind: EntityKind::Text(cadcraft_doc::Text {
-                    insert: at.to3(m.insert.z),
-                    align_pt: None,
-                    height: m.height,
-                    value: l.into(),
-                    rotation: m.rotation,
-                    width_factor: 1.0,
-                    oblique: 0.0,
-                    style: m.style.clone(),
-                    halign: Default::default(),
-                    valign: Default::default(),
-                    backwards: false,
-                    upside_down: false,
-                }),
-            }
+/// The lines of an MTEXT as TEXT, each where the MTEXT draws it: from its attachment point,
+/// wrapped to its width. `None` when it holds more text than a layout reads: the rest would be lost.
+fn explode_mtext(d: &cadcraft_doc::Drawing, e: &Entity, m: &cadcraft_doc::MText) -> Option<Vec<Entity>> {
+    let laid = cadcraft_render::layout_mtext_rows_entity(d, m);
+    if laid.cut_off {
+        return None;
+    }
+    let (width_factor, oblique) = d.text_style(&m.style).map_or((1.0, 0.0), |s| {
+        // As the layout reads it: a file can store one that is no width.
+        (if s.width_factor.is_finite() && s.width_factor > 0.0 { s.width_factor } else { 1.0 }, s.oblique)
+    });
+    // The TEXTs do not keep the MTEXT's xdata (EXPLODE drops it from the pieces of an object): leave
+    // it out of the properties each row copies.
+    let mut common = e.common.clone();
+    common.xdata.clear();
+    let texts = laid
+        .lines
+        .into_iter()
+        .zip(laid.line_starts)
+        .map(|(value, at)| Entity {
+            handle: Handle(0),
+            common: common.clone(),
+            kind: EntityKind::Text(cadcraft_doc::Text {
+                insert: at.to3(m.insert.z),
+                align_pt: None,
+                height: d.mtext_height(m),
+                value,
+                rotation: m.rotation,
+                width_factor,
+                oblique,
+                style: m.style.clone(),
+                halign: Default::default(),
+                valign: Default::default(),
+                backwards: false,
+                upside_down: false,
+            }),
         })
-        .collect()
+        .collect();
+    Some(texts)
 }
 
 /// The entities of a boundary's lines and arcs, on the object's layer and style and at its height
@@ -534,7 +580,7 @@ pub(crate) fn explode_kind(d: &cadcraft_doc::Drawing, e: &Entity) -> Option<Vec<
                 .then(|| faces.into_iter().map(|f| Entity { handle: Handle(0), common: e.common.clone(), kind: EntityKind::Face3d(f) }).collect())
         }
         EntityKind::MLine(m) => Some(crate::cmd::draw2::mline::explode(e, m)),
-        EntityKind::MText(m) => Some(explode_mtext(e, m)),
+        EntityKind::MText(m) => explode_mtext(d, e, m),
         // A region explodes into its boundary's lines and arcs.
         EntityKind::Region(r) => Some(segment_entities(e, r.segments())),
         EntityKind::Dimension(dm) => Some(explode_dimension(d, e, dm)),
@@ -542,7 +588,9 @@ pub(crate) fn explode_kind(d: &cadcraft_doc::Drawing, e: &Entity) -> Option<Vec<
         EntityKind::Tolerance(t) => Some(crate::cmd::tolerance::explode(d, e, t)),
         // A proxy explodes into the picture its file carries, as ordinary objects (the link to the
         // application's own object is gone). Layer 0 and ByBlock in that picture are the proxy's.
-        EntityKind::Unknown(u) if !u.graphics.is_empty() => Some(
+        // A view shown in a viewport stays whole: as plain objects it would leave that viewport and
+        // show in those of other views (#5428).
+        EntityKind::Unknown(u) if !u.graphics.is_empty() && !d.view_is_shown(u) => Some(
             u.graphics
                 .iter()
                 .map(|g| {
@@ -584,8 +632,18 @@ pub(super) fn explode(s: &mut Session, hs: &[Handle]) -> Result<Vec<Handle>> {
         .count();
     // A reference with nothing in it but nested ones that it skews is left whole, and said so.
     let whole = hs.iter().filter(|h| !crate::cmd::curves::is_locked(s, **h) && d.entity(**h).is_some_and(|e| only_skewed(d, e))).count();
+    let one = |e: &Entity| !matches!(&e.kind, EntityKind::Insert(i) if minserted(i)) && moves_a_view(d, e);
+    let with_views = hs.iter().filter(|h| !crate::cmd::curves::is_locked(s, **h) && d.entity(**h).is_some_and(|e| one(e))).count();
+    let shown = |e: &Entity| matches!(&e.kind, EntityKind::Unknown(u) if d.view_is_shown(u));
+    let shown_views = hs.iter().any(|h| !crate::cmd::curves::is_locked(s, *h) && d.entity(*h).is_some_and(|e| shown(e)));
     for _ in 0..grids {
         s.echo("The object is minserted.");
+    }
+    if shown_views {
+        s.echo("A drawing view shown in a layout viewport can't be exploded.");
+    }
+    for _ in 0..with_views {
+        s.echo("A block reference that would move a drawing view in it can't be exploded.");
     }
     for _ in 0..spatial {
         s.echo("A multileader with leader points off its landing's plane can't be exploded.");
@@ -596,7 +654,20 @@ pub(super) fn explode(s: &mut Session, hs: &[Handle]) -> Result<Vec<Handle>> {
     for _ in 0..splined {
         s.echo("A spline leader was exploded into a polyline that approximates its curve.");
     }
-    explode_with(s, hs, explode_kind)
+    // An MTEXT with more text than a layout reads stays whole (see `explode_mtext`): said so.
+    let d = s.doc()?;
+    let mtexts: Vec<Handle> = hs
+        .iter()
+        .filter(|h| !crate::cmd::curves::is_locked(s, **h) && d.entity(**h).is_some_and(|e| matches!(e.kind, EntityKind::MText(_))))
+        .copied()
+        .collect();
+    let exploded = explode_with(s, hs, explode_kind)?;
+    let d = s.doc()?;
+    let kept = mtexts.iter().filter(|h| d.entity(**h).is_some()).count();
+    for _ in 0..kept {
+        s.echo("An MTEXT with more text than a layout reads can't be exploded.");
+    }
+    Ok(exploded)
 }
 
 /// A block reference with more than one row or column (MINSERT).
@@ -717,7 +788,12 @@ pub(crate) fn explode_proxies(s: &mut Session, how: ProxyAs) -> Result<usize> {
         let hs: Vec<Handle> = s
             .doc()?
             .space(&space)
-            .map(|st| st.iter().filter(|e| matches!(&e.kind, EntityKind::Unknown(u) if !u.graphics.is_empty())).map(|e| e.handle).collect())
+            // A drawing view has a picture too, but is no proxy (#5428).
+            .map(|st| {
+                let proxy =
+                    |e: &&std::sync::Arc<Entity>| matches!(&e.kind, EntityKind::Unknown(u) if !u.graphics.is_empty() && !u.is_view_reference());
+                st.iter().filter(proxy).map(|e| e.handle).collect()
+            })
             .unwrap_or_default();
         if hs.is_empty() {
             continue;
