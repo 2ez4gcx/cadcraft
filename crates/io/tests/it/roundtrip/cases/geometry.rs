@@ -293,6 +293,7 @@ pub(crate) fn tables() -> Vec<Case> {
             breaks: None,
             data_link: None,
             kept: None,
+            origin: None,
         }),
     )]
 }
