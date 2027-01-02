@@ -233,9 +233,19 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         });
         ctx.request_repaint();
     }
+    // A request to scroll Drafting Settings dies with the window it was for.
+    // Plain DSETTINGS queued after OSNAP does not inherit the request.
+    if app.ui.dialog.as_deref() != Some("dsettings:osnap") {
+        app.scroll_to_osnap = false;
+        app.osnap_announced = None;
+    }
+    // The Array window waits under Drafting Settings only while they are open.
+    if !app.ui.dialog.as_deref().is_some_and(|d| d.starts_with("dsettings")) {
+        app.array_under_settings = false;
+    }
     app.window_colors_open &= crate::options::shows_display(app.ui.dialog.as_deref());
     crate::layers::clear_inactive_delete_alert(app);
-    if app.ui.dialog.as_deref() != Some("dsettings") {
+    if !app.ui.dialog.as_deref().is_some_and(|d| d.starts_with("dsettings")) {
         ctx.data_mut(|d| d.remove::<BadAngleList>(egui::Id::unique("dsettings_polaraddang_bad")));
     }
     let Some(d) = app.ui.dialog.clone() else { return };
@@ -246,7 +256,7 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         "layers" => crate::layers::dialog(app, ctx, &mut open),
         "qselect" => crate::quick::qselect_dialog(app, ctx, &mut open),
         "parameters" => crate::parametric::parameters_dialog(app, ctx, &mut open),
-        "dsettings" => dsettings(app, ctx, &mut open),
+        "dsettings" | "dsettings:osnap" => dsettings(app, ctx, &mut open),
         "units" => units(app, ctx, &mut open),
         "saveas" => crate::saveas::dialog(app, ctx, &mut open),
         "hatch" => crate::hatchdlg::dialog(app, ctx, &mut open),
@@ -279,7 +289,9 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     }
     // A dialog that closed by opening another (Plot Preview back to Plot) keeps the new one.
     if !open && app.ui.dialog.as_deref() == Some(d.as_str()) {
-        app.ui.dialog = None;
+        // Drafting Settings opened over the Array window (`'OSNAP`): that window comes back.
+        let back = d.starts_with("dsettings") && std::mem::take(&mut app.array_under_settings) && app.array_dlg.is_some();
+        app.ui.dialog = back.then(|| "array".into());
     }
 }
 
@@ -403,7 +415,31 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             }
             tracking_options(ui, s);
             rule(ui);
-            Text::new(crate::tl!("Object Snap")).role(TypeRole::Heading).show(ui);
+            let heading = |ui: &mut egui::Ui| {
+                Text::new(crate::tl!("Object Snap")).role(TypeRole::Heading).show(ui);
+            };
+            if app.scroll_to_osnap || app.osnap_announced.is_some() {
+                // The dialog's body is what scrolls, and `Lazy::reveal` is how an app brings a child to
+                // its top; egui's scroll_to_me does not reach it. The request is kept past the
+                // passes known to be discarded; a queued reveal outlives a discard.
+                let presented = !ui.is_sizing_pass() && !ui.ctx().will_discard();
+                craft::ui::contract::Lazy::new("osnap_heading", 20.0).reveal(app.scroll_to_osnap && !ui.is_sizing_pass()).show(ui, heading);
+                if app.scroll_to_osnap && presented {
+                    app.scroll_to_osnap = false;
+                    app.osnap_announced = Some(ui.ctx().cumulative_pass_nr());
+                }
+            } else {
+                heading(ui);
+            }
+            // Focus stays where it is (a running command keeps the keyboard): a screen reader is told
+            // where the window went instead. A new request is a new node, so it is said again.
+            if let Some(pass) = app.osnap_announced {
+                ui.push_id(pass, |ui| {
+                    let note = ui
+                        .label(egui::RichText::new(crate::tl!("Showing Object Snap settings")).small().color(crate::theme::Tokens::get().text_faint));
+                    ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                });
+            }
             let mut on = s.osmode & cadcraft_engine::snap::mode::OFF == 0;
             if Checkbox::new(Bind::bound(&mut on)).label(crate::tl!("Object Snap On (F3)")).show(ui).response.changed() {
                 if on {

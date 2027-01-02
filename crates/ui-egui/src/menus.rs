@@ -538,6 +538,52 @@ fn open_saveas_dialog(app: &mut CadApp, params: &Value) -> Result<Value, String>
     Ok(Value::Null)
 }
 
+/// Drafting Settings scrolled to Object Snap, for OSNAP or one of its aliases typed by hand
+/// (`'OSNAP` too, which leaves the running command alone). `false` for any other name, and during
+/// LAYWALK. `alias` is the command a user alias spelled exactly as `word` stands for, when the
+/// caller found one: it keeps its priority over the prefixes the engine strips (`_os`). Otherwise the
+/// engine says which command `word` starts, as it does for a name typed there (a Greek alias in
+/// another accent or final sigma too). A point modifier of the running command (`'_from`) is read
+/// first, as the engine reads it. The dash form (`-OSNAP`, `-OS`) is not a window route either: it
+/// goes to the engine. F3, the status bar, calls with parameters, scripts and LISP do
+/// not come here: they keep toggling or setting object snap in the engine.
+pub(crate) fn open_typed_osnap(app: &mut CadApp, word: &str, alias: Option<&str>) -> bool {
+    if app.session.names_point_modifier(word) {
+        return false;
+    }
+    let command = match alias {
+        Some(command) => Some(command.to_string()),
+        // The dash form (`-OSNAP`, `-OS`, `'-DDOSNAP`) is no window route: the engine strips the
+        // dash to find OSNAP, but the typed word still runs there as it always did.
+        None if word.trim_start_matches(['\'', '_', '.']).starts_with('-') => return false,
+        None => app.session.typed_command_id(word),
+    };
+    if command.as_deref() != Some("osnap") {
+        return false;
+    }
+    // LAYWALK ends when another window takes the place of its own: during a walk OSNAP stays on
+    // the command line.
+    if app.session.layer_walk().is_some() || app.session.suspended.as_ref().is_some_and(|r| r.id == "laywalk") {
+        return false;
+    }
+    // The Edit Text window keeps what was typed in it only while it stays: another window in its
+    // place drops the draft. Drafting Settings waits until the edit is finished or cancelled.
+    if app.ui.dialog.as_deref().is_some_and(|d| d.starts_with("textedit:")) {
+        app.session.echo(crate::tl!("Finish or cancel the text edit before opening Drafting Settings.").to_string());
+        return true;
+    }
+    // Only a window that is open now comes back: `array_dlg` alone stays after the window was
+    // closed with `ui.dialog.close`. Asking again while the settings are open keeps the flag.
+    match app.ui.dialog.as_deref() {
+        Some("array") => app.array_under_settings = app.array_dlg.is_some(),
+        Some(d) if d.starts_with("dsettings") => {}
+        _ => app.array_under_settings = false,
+    }
+    app.ui.dialog = Some("dsettings:osnap".into());
+    app.scroll_to_osnap = true;
+    true
+}
+
 /// Typed or menu-invoked (no parameters), these open or close their dialogs; with parameters they
 /// are not handled here, and the engine runs the command.
 fn run_typed_dialog_command(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
@@ -806,7 +852,8 @@ fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
             crate::hatchdlg::open_edit(app);
             Ok(Value::Null)
         }
-        "properties" | "pr" | "props" | "ch" if params.is_null() => {
+        // A user's own alias of one of these names keeps its command, also with inputs after it.
+        "properties" | "pr" | "props" | "ch" | "mo" if params.is_null() && cadcraft_engine::cmd::resolve_alias(id) == "properties" => {
             crate::docking::command(app, false, &json!({"operation":"open", "panel":"properties"}))
         }
         _ => return run_typed_dialog_command(app, id, params),

@@ -478,6 +478,14 @@ pub struct CadApp {
     pub quit_requested: bool,
     /// Close the open dialog as its title bar's × does ([`dialogs::show`]).
     pub(crate) close_dialog: dialogs::Close,
+    /// Drafting Settings was just asked for at its Object Snap section.
+    pub(crate) scroll_to_osnap: bool,
+    /// Drafting Settings was scrolled to Object Snap on request, in the pass this holds: it says so
+    /// (a live region) for as long as it stays open as that request left it.
+    pub(crate) osnap_announced: Option<u64>,
+    /// The Array window was open when Drafting Settings took its place (`'OSNAP`): closing the
+    /// settings brings it back. A window closed before that stays closed.
+    pub(crate) array_under_settings: bool,
     /// Whether Options shows its Drawing Window Colors window.
     pub(crate) window_colors_open: bool,
     /// The drawing UID and refusal shown by the Layer Properties Manager's delete alert.
@@ -642,6 +650,9 @@ impl CadApp {
             frame_ms: 0.0,
             quit_requested: false,
             close_dialog: dialogs::Close::No,
+            scroll_to_osnap: false,
+            osnap_announced: None,
+            array_under_settings: false,
             window_colors_open: false,
             layer_delete_refusal: None,
             quit_confirmed: false,
@@ -1058,6 +1069,15 @@ impl CadApp {
         {
             return self.start_or_error(&name);
         }
+        // `'OSNAP` while a command waits for input: the window opens and the command keeps waiting.
+        if self.session.prompting()
+            && let Some(word) = text.split_whitespace().next()
+            && word.starts_with('\'')
+            && word == text.trim()
+            && menus::open_typed_osnap(self, word, None)
+        {
+            return None;
+        }
         let mut unknown = None;
         if !self.session.prompting() {
             let first = text.split_whitespace().next().unwrap_or("");
@@ -1080,14 +1100,15 @@ impl CadApp {
             // dialog, typed as is or with the Greek layout active. With more on the line
             // (`KR P ANSI31`) it goes to the engine, which runs the command with those inputs.
             let alone = text.split_whitespace().nth(1).is_none();
-            let name = if alone {
-                cadcraft_engine::cmd::file::user_alias_command(first)
-                    .or_else(|| cadcraft_engine::cmd::file::user_alias_command(&name))
-                    .unwrap_or(name)
-            } else {
-                name
-            };
+            let alias = alone
+                .then(|| cadcraft_engine::cmd::file::user_alias_command(first).or_else(|| cadcraft_engine::cmd::file::user_alias_command(&name)))
+                .flatten();
+            let name = alias.clone().unwrap_or(name);
             let rename_with_inputs = !alone && matches!(name.as_str(), "rename" | "ren");
+            // OSNAP typed alone opens Drafting Settings; an exact user alias keeps its own command.
+            if alone && !lisp_wins && menus::open_typed_osnap(self, first, alias.as_deref()) {
+                return None;
+            }
             if !first.is_empty() && !lisp_wins && !json_form && !rename_with_inputs && menus::run_ui_command(self, &name, &Value::Null).is_some() {
                 // With no file system (the web) a typed `OPEN plan.dxf` can only show the picker:
                 // say the name was not used rather than drop it unseen. `name` is the command as it
