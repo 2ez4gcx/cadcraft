@@ -22,20 +22,21 @@ fn drafting_snap_filters_apply_and_survive_restarts() {
 
     let mut a = app();
     a.ui.dialog = Some("dsettings".into());
-    let mut harness = Harness::builder().with_size(egui::vec2(900.0, 560.0)).build_ui_state(
-        |ui, app: &mut CadApp| {
-            cadcraft_ui_egui::theme::apply(ui.ctx(), egui::Theme::Dark, false);
-            cadcraft_ui_egui::dialogs::show(app, ui.ctx());
-        },
-        a,
-    );
+    let mut harness =
+        Harness::builder().with_context_setup(cadcraft_ui_egui::framework::install_headless).with_size(egui::vec2(900.0, 560.0)).build_ui_state(
+            |ui, app: &mut CadApp| {
+                cadcraft_ui_egui::theme::apply(ui.ctx(), egui::Theme::Dark, false);
+                cadcraft_ui_egui::dialogs::show(app, ui.ctx());
+            },
+            a,
+        );
     harness.run_steps(5);
     assert_eq!(harness.state().session.settings.object_snap_options(), 7);
     for (label, expected) in [("Ignore hatch objects", 6), ("Ignore dimension extension-line endpoints", 2)] {
         harness.get_by_role_and_label(Role::CheckBox, label).scroll_to_me();
         harness.run_steps(5);
         let checkbox = harness.get_by_role_and_label(Role::CheckBox, label);
-        let dialog = harness.get_by_role_and_label(Role::Window, "Drafting Settings");
+        let dialog = harness.get_by_role_and_label(Role::Dialog, "Drafting Settings");
         assert!(dialog.rect().contains_rect(checkbox.rect()), "{label} is outside the scroll viewport");
         assert_eq!(checkbox.accesskit_node().toggled(), Some(Toggled::True));
         checkbox.click();
