@@ -412,12 +412,21 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             }
             tracking_options(ui, s);
             rule(ui);
-            let heading = Text::new(crate::tl!("Object Snap")).role(TypeRole::Heading).show(ui);
-            // Not while egui is still measuring the new window: the scroll would be lost.
-            if app.scroll_to_osnap && !ui.is_sizing_pass() {
-                heading.scroll_to_me(Some(egui::Align::TOP));
-                app.scroll_to_osnap = false;
-                app.osnap_announced = Some(ui.ctx().cumulative_pass_nr());
+            let heading = |ui: &mut egui::Ui| {
+                Text::new(crate::tl!("Object Snap")).role(TypeRole::Heading).show(ui);
+            };
+            if app.scroll_to_osnap || app.osnap_announced.is_some() {
+                // The dialog's body is what scrolls, and `Lazy::reveal` is how an app brings a child to
+                // its top; egui's scroll_to_me does not reach it. The request is kept past the
+                // passes known to be discarded; a queued reveal outlives a discard.
+                let presented = !ui.is_sizing_pass() && !ui.ctx().will_discard();
+                craft::ui::contract::Lazy::new("osnap_heading", 20.0).reveal(app.scroll_to_osnap && !ui.is_sizing_pass()).show(ui, heading);
+                if app.scroll_to_osnap && presented {
+                    app.scroll_to_osnap = false;
+                    app.osnap_announced = Some(ui.ctx().cumulative_pass_nr());
+                }
+            } else {
+                heading(ui);
             }
             // Focus stays where it is (a running command keeps the keyboard): a screen reader is told
             // where the window went instead. A new request is a new node, so it is said again.
