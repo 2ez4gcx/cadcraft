@@ -18,7 +18,7 @@ use cadcraft_doc::{Drawing, Prim, Space};
 use cadcraft_geom::{Ellipse, Line, PI, Segment, TAU, Vec2, angle_in_sweep, intersect_ext, norm_angle};
 use serde::Serialize;
 
-use super::{SnapHit, mode};
+use super::{Neighborhood, SnapHit, mode};
 
 /// The most points kept acquired (as AutoCAD: seven).
 pub const MAX_ACQUIRED: usize = 7;
@@ -238,7 +238,7 @@ fn same_shape(a: &PathShape, b: &PathShape) -> bool {
 pub struct TrackConfig {
     /// OTRACK (F11): acquired points send alignment paths.
     pub otrack: bool,
-    /// Running object snaps (OSMODE, with the F3 off bit).
+    /// Running object snaps with the F3 off bit and the effective object snap filters.
     pub osmode: u32,
     /// Directions (radians) polar tracking follows from the base point; empty when polar is off
     /// or ortho is on.
@@ -259,15 +259,17 @@ impl TrackConfig {
     /// direction (radians) of the last segment when the base point ends it.
     pub fn relative_to(s: &crate::Settings, angbase: f64, last: Option<f64>) -> Self {
         let additional: &[f64] = if s.polar_flags & polarmode::ADDITIONAL != 0 { &s.polaraddang } else { &[] };
-        let absolute = polar_angles(s.polarang, additional, angbase);
+        // Measured in the current UCS: from ANGBASE off its X axis.
+        let ucs = if s.ucs_angle.is_finite() { s.ucs_angle } else { 0.0 };
+        let absolute = polar_angles(s.polarang, additional, angbase + ucs);
         let polar = match last.filter(|a| a.is_finite() && s.polar_flags & polarmode::RELATIVE != 0) {
             Some(a) => polar_angles(s.polarang, additional, a),
             None => absolute.clone(),
         };
-        let track_angles = if s.polar_flags & polarmode::TRACK_POLAR != 0 { absolute } else { orthogonal() };
+        let track_angles = if s.polar_flags & polarmode::TRACK_POLAR != 0 { absolute } else { orthogonal(ucs) };
         TrackConfig {
             otrack: s.otrack,
-            osmode: s.osmode,
+            osmode: s.object_snap_modes(s.osmode),
             polar_angles: if s.polarmode && !s.orthomode { polar } else { Vec::new() },
             track_angles,
             shift_acquire: s.polar_flags & polarmode::SHIFT_ACQUIRE != 0,
@@ -279,9 +281,9 @@ impl TrackConfig {
     }
 }
 
-/// Horizontal and vertical, both ways.
-fn orthogonal() -> Vec<f64> {
-    vec![0.0, PI / 2.0, PI, 1.5 * PI]
+/// Along the UCS axes (turned `ucs` radians from the world's), both ways.
+fn orthogonal(ucs: f64) -> Vec<f64> {
+    [0.0, PI / 2.0, PI, 1.5 * PI].iter().map(|a| norm_angle(a + ucs)).collect()
 }
 
 /// Every multiple of the increment `inc` (POLARANG) around the circle, plus the `additional`
@@ -378,6 +380,11 @@ impl Tracker {
         if !self.acquired.iter().any(|a| a.same(&cand)) {
             self.toggle(cand);
         }
+    }
+
+    /// Whether a temporary tracking point waits for the command's point.
+    pub(crate) fn has_temporary(&self) -> bool {
+        self.acquired.iter().any(|a| matches!(a, Acquired::Temporary { .. }))
     }
 
     /// Release the temporary tracking points (the command took a point).
@@ -480,13 +487,38 @@ impl Tracker {
         cfg: &TrackConfig,
         base: Option<Vec2>,
     ) -> Option<Track> {
-        let t = self.find(d, space, cursor, aperture, tol, cfg, base);
+        self.track_with_frozen(d, space, cursor, aperture, tol, cfg, base, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn track_with_frozen(
+        &mut self,
+        d: &Drawing,
+        space: &Space,
+        cursor: Vec2,
+        aperture: f64,
+        tol: f64,
+        cfg: &TrackConfig,
+        base: Option<Vec2>,
+        frozen: &[String],
+    ) -> Option<Track> {
+        let t = self.find(d, space, cursor, aperture, tol, cfg, base, frozen);
         self.last = t.clone();
         t
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn find(&self, d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, tol: f64, cfg: &TrackConfig, base: Option<Vec2>) -> Option<Track> {
+    fn find(
+        &self,
+        d: &Drawing,
+        space: &Space,
+        cursor: Vec2,
+        aperture: f64,
+        tol: f64,
+        cfg: &TrackConfig,
+        base: Option<Vec2>,
+        frozen: &[String],
+    ) -> Option<Track> {
         if !(cursor.is_finite() && aperture.is_finite() && tol.is_finite() && aperture > 0.0 && tol > 0.0) {
             return None;
         }
@@ -536,8 +568,8 @@ impl Tracker {
         // 2. A path crossing an object.
         if cfg.running(mode::INT | mode::APP) {
             let ix = crate::spatial::index(d, space);
-            let prims = super::gather(d, space, &ix, cursor, aperture, mode::NEA).map(|(_, p)| p).unwrap_or_default();
-            for prim in prims.iter().take(200) {
+            let near_geometry = super::gather_in(d, space, &ix, cursor, aperture, mode::NEA, frozen, None).map(|(_, p, _)| p).unwrap_or_default();
+            for prim in near_geometry.prims.iter().take(200) {
                 let extend = cfg.running(mode::APP) && super::extendable(prim);
                 for seg in super::prim_segments(prim) {
                     let seg = super::fix_circle(&seg);
@@ -587,12 +619,27 @@ pub fn candidate(
     cfg: &TrackConfig,
     base: Option<Vec2>,
 ) -> Option<Acquired> {
+    candidate_with_frozen(d, space, cursor, hit, aperture, cfg, base, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn candidate_with_frozen(
+    d: &Drawing,
+    space: &Space,
+    cursor: Vec2,
+    hit: Option<&SnapHit>,
+    aperture: f64,
+    cfg: &TrackConfig,
+    base: Option<Vec2>,
+    frozen: &[String],
+) -> Option<Acquired> {
     if !can_acquire(cursor, aperture, cfg) {
         return None;
     }
     let ix = crate::spatial::index(d, space);
-    let prims = super::gather(d, space, &ix, cursor, aperture, mode::NEA).map(|(_, p)| p).unwrap_or_default();
-    candidate_from_prims(cursor, hit, aperture, cfg, base, &prims)
+    let modes = mode::NEA | (cfg.osmode & (mode::EXT | mode::IGNORE_DIM_ENDS));
+    let near_geometry = super::gather_in(d, space, &ix, cursor, aperture, modes, frozen, None).map(|(_, p, _)| p).unwrap_or_default();
+    candidate_from_prims(cursor, hit, aperture, cfg, base, &near_geometry)
 }
 
 pub(crate) fn candidate_with_prims(
@@ -601,12 +648,12 @@ pub(crate) fn candidate_with_prims(
     aperture: f64,
     cfg: &TrackConfig,
     base: Option<Vec2>,
-    prims: &[Prim],
+    near: &Neighborhood,
 ) -> Option<Acquired> {
     if !can_acquire(cursor, aperture, cfg) {
         return None;
     }
-    candidate_from_prims(cursor, hit, aperture, cfg, base, prims)
+    candidate_from_prims(cursor, hit, aperture, cfg, base, near)
 }
 
 fn can_acquire(cursor: Vec2, aperture: f64, cfg: &TrackConfig) -> bool {
@@ -619,10 +666,10 @@ fn candidate_from_prims(
     aperture: f64,
     cfg: &TrackConfig,
     base: Option<Vec2>,
-    prims: &[Prim],
+    near: &Neighborhood,
 ) -> Option<Acquired> {
     let hit = hit.filter(|h| h.deferred.is_none() && h.mode != mode::NEA && h.point.is_finite());
-    let ext_end = if cfg.running(mode::EXT) { extension_near(prims, hit.map_or(cursor, |h| h.point), aperture) } else { None };
+    let ext_end = if cfg.running(mode::EXT) { extension_near(near, hit.map_or(cursor, |h| h.point), aperture) } else { None };
     if let Some((at, ext)) = ext_end
         && hit.is_none_or(|h| h.point.dist(at) <= cadcraft_geom::EPS * (1.0 + at.len()))
     {
@@ -631,7 +678,8 @@ fn candidate_from_prims(
     if let Some(h) = hit {
         return cfg.otrack.then_some(Acquired::Point { at: h.point, name: h.name, ext: None });
     }
-    let (prim, at) = prims
+    let (prim, at) = near
+        .prims
         .iter()
         .filter(|p| super::extendable(p))
         .filter_map(|p| {
@@ -711,9 +759,9 @@ fn extension_ends(prim: &Prim) -> Vec<(Vec2, PathShape)> {
 }
 
 /// The open end nearest `p` within `aperture` and the extension path from it.
-fn extension_near(prims: &[Prim], p: Vec2, aperture: f64) -> Option<(Vec2, PathShape)> {
+fn extension_near(near: &Neighborhood, p: Vec2, aperture: f64) -> Option<(Vec2, PathShape)> {
     let mut best: Option<(f64, Vec2, PathShape)> = None;
-    for (end, shape) in prims.iter().flat_map(extension_ends) {
+    for (end, shape) in near.with_endpoints().flat_map(extension_ends) {
         let dd = end.dist(p);
         if !dd.is_finite() || dd > aperture || best.as_ref().is_some_and(|(bd, ..)| *bd <= dd) {
             continue;
@@ -742,17 +790,64 @@ pub fn polar_snap(t: &Track, step: f64) -> Option<Track> {
     (k.is_finite() && point.is_finite()).then(|| Track { point, ..t.clone() })
 }
 
+/// Where one of `paths` crosses `along`, nearest to the cursor `p` and within the aperture; not at
+/// the point either of them comes from.
+fn crossing_of(paths: &[Path], along: Path, p: Vec2, q: &CursorQuery) -> Option<Track> {
+    let mut best: Option<Track> = None;
+    for path in paths {
+        for seg in path.shape.segments() {
+            for x in along.shape.segments().iter().flat_map(|a| intersect_ext(a, &seg, true)) {
+                if x.is_finite()
+                    && x.dist(p) <= q.aperture
+                    && x.dist(path.from) > q.tol
+                    && x.dist(along.from) > q.tol
+                    && along.shape.contains(x)
+                    && path.shape.holds(&seg, x)
+                    && best.as_ref().is_none_or(|b| x.dist(p) < b.point.dist(p))
+                {
+                    best = Some(Track { point: x, paths: vec![*path, along], object: None });
+                }
+            }
+        }
+    }
+    best
+}
+
 /// What one cursor update gives: the point to use and why.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CursorSnap {
     pub point: Vec2,
+    /// `point` before TK's run held it on its axis: what a value locked in Dynamic Input applies
+    /// to. `None` when no run waits for its next point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_run: Option<Vec2>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snap: Option<SnapHit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub track: Option<Track>,
     /// An acquisition is pending: update again after [`DWELL`] even if the cursor rests.
     pub wait: bool,
+    /// Where grid snap puts the cursor (SNAPMODE on, rectangular or isometric), before object
+    /// snaps, tracking and ortho: where the crosshair is drawn. `None` when grid snap is off or
+    /// PolarSnap steps along the tracking paths instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid: Option<Vec2>,
+}
+
+/// The grid point snap mode puts `raw` on: the isometric lattice with isometric snap style, the
+/// rectangular snap grid otherwise. `None` when snap mode is off or set to PolarSnap.
+fn grid_point(doc: &Drawing, space: &Space, s: &crate::Settings, raw: Vec2) -> Option<Vec2> {
+    if !s.snapmode || s.polarsnap {
+        return None;
+    }
+    let (p, after) = super::iso::grid_snap(doc, space, s.clone(), raw);
+    if !after.snapmode {
+        // The isometric lattice took it.
+        return Some(p);
+    }
+    let (origin, angle) = super::grid_frame_in(doc, space);
+    Some(super::grid_snap(raw, doc.header.snap_unit(), origin, angle))
 }
 
 /// One cursor update's inputs besides the cursor.
@@ -770,46 +865,73 @@ pub struct CursorQuery {
     pub tol: f64,
     /// Seconds on any steady clock (acquisition timing).
     pub now: f64,
-    /// Shift is held.
+    /// Shift is held: it overrides ortho for as long as it is held, and acquires tracking
+    /// points with POLARMODE bit 8.
     pub shift: bool,
 }
 
 impl crate::Session {
     /// The cursor at a point prompt, snapped: running object snaps first (resting on a snap point
     /// acquires it for tracking), then grid snap, then tracking paths (polar, object snap
-    /// tracking, Extension, Parallel, Apparent Intersection), then ortho.
+    /// tracking, Extension, Parallel, Apparent Intersection), then ortho. At TK's "Next point" the
+    /// result is on the run's axis, where a click puts the next tracking point.
     pub fn snap_cursor(&mut self, raw: Vec2, q: &CursorQuery) -> CursorSnap {
         // Snap and grid spacing are the drawing's (SNAPUNIT/GRIDUNIT live in its header).
-        let s = self.drafting_settings();
+        let mut s = self.drafting_settings();
+        // Holding Shift overrides ortho while it is held: on when ORTHOMODE is off, off when it
+        // is on (ORTHOMODE itself is unchanged). Ortho on also turns polar tracking off.
+        s.orthomode ^= q.shift;
         let angbase = self.angle_settings().angbase;
         let Ok(st) = self.state() else { return CursorSnap { point: raw, ..Default::default() } };
-        let (doc, space) = (st.doc.clone(), st.edit_space());
+        let (doc, space, frozen) = (st.doc.clone(), st.edit_space(), st.viewport_frozen().to_vec());
         if !raw.is_finite() {
             return CursorSnap { point: raw, ..Default::default() };
         }
         // Polar angles relative to the last segment when the base point is where it ends.
         let last = self.last_segment.filter(|(_, b)| q.base.is_some_and(|base| base.near(*b, 1e-9 * (1.0 + b.len())))).map(|(a, b)| a.angle_to(b));
-        let cfg = TrackConfig::relative_to(&s, angbase, last);
-        let osmode = s.osmode | if s.osnaphatch { mode::HATCH } else { 0 };
+        let mut cfg = TrackConfig::relative_to(&s, angbase, last);
+        // A TK run goes straight across or up whatever the polar angles are. With polar on, those
+        // two axes are its paths, so the cursor finds where the run crosses an object or a path.
+        let run = self.tracking_run_from();
+        let on_run = |p: Vec2| run.map_or(p, |from| super::ortho_at(from, p, s.ucs_angle));
+        if run.is_some() && !cfg.polar_angles.is_empty() {
+            cfg.polar_angles = orthogonal(if s.ucs_angle.is_finite() { s.ucs_angle } else { 0.0 });
+        }
+        let osmode = cfg.osmode;
         let ix = crate::spatial::index(&doc, &space);
-        let (hit, near_prims) = super::osnap_with_neighborhood(&doc, &space, &ix, raw, q.aperture, osmode, q.base, q.deferred);
-        let cand = match (osmode & mode::HATCH, near_prims.as_deref()) {
+        let (hit, near_prims) = super::osnap_with_neighborhood(&doc, &space, &ix, raw, q.aperture, osmode, q.base, q.deferred, &frozen);
+        let cand = match (osmode & mode::HATCH, near_prims.as_ref()) {
             (0, Some(prims)) => candidate_with_prims(raw, hit.as_ref(), q.aperture, &cfg, q.base, prims),
-            _ => candidate(&doc, &space, raw, hit.as_ref(), q.aperture, &cfg, q.base),
+            _ => candidate_with_frozen(&doc, &space, raw, hit.as_ref(), q.aperture, &cfg, q.base, &frozen),
         };
         let wait = self.tracking.hover(cand, q.now, cfg.shift_acquire, q.shift);
+        // Grid snap (the isometric lattice with SNAPSTYL 1) moves the crosshair whatever snaps.
+        let grid = grid_point(&doc, &space, &s, raw);
         if let Some(h) = hit {
             self.tracking.last = None;
-            return CursorSnap { point: h.point, snap: Some(h), track: None, wait };
+            return CursorSnap { point: on_run(h.point), before_run: run.map(|_| h.point), snap: Some(h), track: None, wait, grid };
         }
-        // Isometric snap (SNAPSTYL 1): its lattice in place of the rectangular grid.
-        let (raw, s) = super::iso::grid_snap(&doc, s, raw);
-        let mut p = raw;
-        if s.snapmode && !s.polarsnap {
-            let (origin, angle) = super::grid_frame(&doc);
-            p = super::grid_snap(p, doc.header.snap_unit(), origin, angle);
+        let mut p = grid.unwrap_or(raw);
+        let mut track = self.tracking.track_with_frozen(&doc, &space, p, q.aperture, q.tol, &cfg, q.base, &frozen);
+        // Ortho holds the cursor to its direction from the base point; only an object snap leaves
+        // it, as the apparent intersection of two objects is. A path counts where it crosses that
+        // direction, or when it runs along it.
+        if let Some(base) = q.base
+            && s.orthomode
+            && !q.corner
+            && let dir = (super::iso::constrain(&s, base, p) - base).normalized()
+            && dir != Vec2::ZERO
+            && track.as_ref().is_none_or(|t| {
+                // Only rounding: at map coordinates a path a millimetre beside the direction is another one.
+                let rounding = 16.0 * f64::EPSILON * (1.0 + t.point.len() + base.len());
+                (t.object.is_none() || t.paths.iter().all(Path::slides)) && dir.cross(t.point - base).abs() > rounding
+            })
+        {
+            let along = Path { shape: PathShape::Ray { origin: base, dir }, kind: PathKind::Alignment, from: base, name: "Ortho" };
+            track = crossing_of(&self.tracking.paths(&cfg, q.base), along, p, q);
+            self.tracking.last = track.clone();
         }
-        if let Some(mut t) = self.tracking.track(&doc, &space, p, q.aperture, q.tol, &cfg, q.base) {
+        if let Some(mut t) = track {
             // PolarSnap (SNAPTYPE 1): steps of POLARDIST, or of the snap X spacing when it is 0.
             let step = if s.polardist > 0.0 { s.polardist } else { s.snapunit.x };
             if s.snapmode
@@ -819,14 +941,20 @@ impl crate::Session {
                 t = snapped;
                 self.tracking.last = Some(t.clone());
             }
-            return CursorSnap { point: t.point, snap: None, track: Some(t), wait };
+            let point = on_run(t.point);
+            // The run alone is already shown by its guide, so its ray to the edge of the screen isn't.
+            let plain = run.is_some() && t.object.is_none() && t.paths.iter().all(|p| p.kind == PathKind::Polar);
+            if plain {
+                self.tracking.last = None;
+            }
+            return CursorSnap { point, before_run: run.map(|_| t.point), snap: None, track: (!plain).then_some(t), wait, grid };
         }
         if let Some(b) = q.base
             && s.orthomode
             && !q.corner
         {
-            p = super::iso::ortho(&self.settings, b, p);
+            p = super::iso::ortho(&s, b, p);
         }
-        CursorSnap { point: p, snap: None, track: None, wait }
+        CursorSnap { point: on_run(p), before_run: run.map(|_| p), snap: None, track: None, wait, grid }
     }
 }
