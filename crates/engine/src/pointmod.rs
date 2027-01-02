@@ -164,7 +164,14 @@ pub fn snap_candidates_with_frozen(
     if base.is_some_and(|b| !b.is_finite()) {
         return Vec::new();
     }
-    crate::snap::osnap_all_with_frozen(d, space, cursor, aperture, osmode, base, deferred, frozen)
+    // The object snap picked at the cursor first, then the others, each point once.
+    let mut out: Vec<SnapHit> = crate::snap::osnap_with_frozen(d, space, cursor, aperture, osmode, base, deferred, frozen).into_iter().collect();
+    for h in crate::snap::osnap_all_with_frozen(d, space, cursor, aperture, osmode, base, deferred, frozen) {
+        if !out.iter().any(|o| o.same(&h, aperture)) {
+            out.push(h);
+        }
+    }
+    out
 }
 
 /// Strip the international (`_`) and transparent (`'`) prefixes a modifier may be typed with.
@@ -533,7 +540,6 @@ impl Session {
                             p = h.point;
                         }
                         None => {
-                            self.point_mods.push(Frame::Snap { mode });
                             self.echo(format!("No {} found for specified point.", snap_name(mode)));
                             return Ok(Took::Nothing);
                         }

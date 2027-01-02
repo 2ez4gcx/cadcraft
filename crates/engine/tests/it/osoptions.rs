@@ -143,13 +143,15 @@ fn typed_endpoint_override_uses_the_same_filter() {
     let (mut s, _, points) = fixture();
     let p = points[0];
     s.cmdline("line").unwrap();
-    s.cmdline("end").unwrap();
+    // A typed snap that finds nothing rejects the point and is used up.
     for rejected in [p, Vec2::new(50.0, 50.0)] {
+        s.cmdline("end").unwrap();
         s.cmdline(&format!("{},{}", rejected.x, rejected.y)).unwrap();
-        assert!(s.prompt_text().ends_with("Endpoint of:"));
+        assert!(s.prompt_text().contains("Specify first point"), "{}", s.prompt_text());
         assert!(s.log.last().unwrap().contains("No Endpoint"));
     }
     set(&mut s, "OSOPTIONS", json!(3));
+    s.cmdline("end").unwrap();
     s.cmdline(&format!("{},{}", p.x + 0.01, p.y)).unwrap();
     assert_eq!(s.current_prompt().unwrap().base, Some(p));
     assert_eq!(s.snap_override(), None);
@@ -207,10 +209,38 @@ fn imported_dimension_blocks_filter_extension_lines_but_keep_dimension_lines() {
     s.cmdline("line").unwrap();
     s.cmdline("end").unwrap();
     s.cmdline(&format!("{},{}", end.x, end.y)).unwrap();
-    assert!(s.prompt_text().ends_with("Endpoint of:"));
+    assert!(s.prompt_text().contains("Specify first point"), "{}", s.prompt_text());
     set(&mut s, "OSOPTIONS", json!(3));
+    s.cmdline("end").unwrap();
     s.cmdline(&format!("{},{}", end.x, end.y)).unwrap();
     assert_eq!(s.current_prompt().unwrap().base, Some(end));
+}
+
+/// Tab starts on the snap the cursor shows, with the filters on and off.
+#[test]
+fn cycling_starts_with_the_picked_snap() {
+    let (mut s, _, _) = fixture();
+    s.execute("line", &json!({"points": [[0, 0], [10, 3]]})).unwrap();
+    s.cmdline("circle 5,3 1").unwrap();
+    let all = mode::END | mode::MID | mode::CEN | mode::NOD | mode::QUA | mode::INT | mode::PER | mode::TAN | mode::NEA;
+    let base = Some(Vec2::new(2.0, 7.0));
+    let mut picked = 0;
+    for options in [3, 7] {
+        set(&mut s, "OSOPTIONS", json!(options));
+        let modes = s.settings.object_snap_modes(all);
+        let d = s.doc().unwrap();
+        for ix in 0..=22 {
+            for iy in 0..=16 {
+                let p = Vec2::new(-0.5 + 0.5 * f64::from(ix), -2.0 + 0.5 * f64::from(iy));
+                for (base, deferred) in [(None, false), (base, false), (base, true)] {
+                    let first = cadcraft_engine::pointmod::snap_candidates(d, &Space::Model, p, 0.6, modes, base, deferred).into_iter().next();
+                    assert_eq!(first, snap::osnap(d, &Space::Model, p, 0.6, modes, base, deferred), "{p:?} {base:?} {deferred}");
+                    picked += usize::from(first.is_some());
+                }
+            }
+        }
+    }
+    assert!(picked > 100, "the cursor positions reach the objects: {picked}");
 }
 
 #[test]
