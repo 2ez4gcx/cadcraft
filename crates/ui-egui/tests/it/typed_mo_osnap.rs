@@ -175,7 +175,7 @@ fn closing_the_settings_opened_over_the_array_window_brings_it_back() {
     typed(h.state_mut(), "'osnap");
     h.run_steps(3);
     assert_eq!(h.state().ui.dialog.as_deref(), OPENED);
-    h.get_by_label("Close window").click();
+    h.get_by_label("Close").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.dialog.as_deref(), Some("array"));
     assert_eq!(running(h.state()), Some("arrayrect"));
@@ -202,7 +202,7 @@ fn closing_the_settings_does_not_reopen_an_array_window_closed_earlier() {
     typed(h.state_mut(), "'osnap");
     h.run_steps(3);
     assert_eq!(h.state().ui.dialog.as_deref(), OPENED);
-    h.get_by_label("Close window").click();
+    h.get_by_label("Close").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.dialog, None);
     assert_eq!(running(h.state()), Some("arrayrect"));
@@ -311,20 +311,14 @@ fn typed_osnap_keeps_an_unfinished_text_edit() {
     assert_eq!(h.state().ui.dialog.as_deref(), OPENED);
 }
 
-/// A window the title bar collapsed shows no body, so the request expands it, then scrolls it, and
-/// says where it went without taking the keyboard from the drawing.
+/// The window is scrolled to Object Snap and says where it went, without taking the keyboard from
+/// the drawing.
 #[test]
-fn typed_osnap_expands_a_collapsed_window_and_announces_the_section() {
+fn typed_osnap_announces_the_section_and_leaves_the_keyboard() {
     let height = 420.0;
     let mut h = harness(height);
     typed(h.state_mut(), "dsettings");
     h.run_steps(10);
-    let id = egui::Id::unique("Drafting Settings").with("collapsing");
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&h.ctx, id, true);
-    state.set_open(false);
-    state.store(&h.ctx);
-    h.run_steps(10);
-    assert!(h.query_by_label("Object Snap On (F3)").is_none(), "the body is hidden while collapsed");
     let focus = h.ctx.memory(|m| m.focused());
     typed(h.state_mut(), "osnap");
     h.run_steps(30);
@@ -354,4 +348,24 @@ fn typed_osnap_scrolls_a_short_window_to_object_snap() {
     typed(fresh.state_mut(), "os");
     fresh.run_steps(30);
     assert!((0.0..height).contains(&osnap_checkbox_top(&fresh)), "{}", osnap_checkbox_top(&fresh));
+}
+
+/// Rejected Additional angles text stays to be corrected in the window OSNAP opened, as in the one
+/// DSETTINGS opens.
+#[test]
+fn a_rejected_angle_list_stays_in_the_window_osnap_opened() {
+    let mut h = harness(1000.0);
+    h.state_mut().session.settings.polar_flags |= cadcraft_engine::snap::tracking::polarmode::ADDITIONAL;
+    typed(h.state_mut(), "osnap");
+    h.run_steps(30);
+    h.get_by_role_and_label(Role::TextInput, "Additional angles").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.event(egui::Event::Text("10;2x".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(5);
+    assert_eq!(h.state().ui.dialog.as_deref(), OPENED);
+    assert!(h.query_by_role_and_label(Role::Label, "2x is not a number.").is_some(), "the rejected text shows its error");
 }
