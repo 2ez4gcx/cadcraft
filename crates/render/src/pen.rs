@@ -62,7 +62,7 @@ pub const WIDE_MM: f32 = 0.25;
 const MAX_PEN_LINEWEIGHT_MM: f64 = 655.35;
 
 /// The widest lineweight (mm) anything in `d` or `table` can plot with, bounded by the
-/// lineweight representation ([`MAX_PEN_LINEWEIGHT_MM`]). Entities, layers, the lineweights
+/// lineweight representation ([`MAX_PEN_LINEWEIGHT_MM`]). Entities, attributes, layers, the lineweights
 /// layout viewports set for layers, styles and `LWDEFAULT` are all scanned, so the margin a window
 /// plot or a viewport keeps follows the drawing's own lineweights rather than one fixed width;
 /// pen-style fills use this full width even though PDF strokes are clamped separately.
@@ -95,6 +95,14 @@ pub fn max_plotted_lineweight_mm(d: &Drawing, lineweights: bool, table: Option<&
         for e in store.iter() {
             if let cadcraft_doc::Lineweight::Mm100(v) = e.common.lineweight {
                 *max = max.max(f64::from(v) / 100.0);
+            }
+            // An attribute can have a lineweight of its own.
+            if let cadcraft_doc::EntityKind::Insert(ins) = &e.kind {
+                for a in &ins.attribs {
+                    if let Some(cadcraft_doc::Lineweight::Mm100(v)) = a.props.lineweight {
+                        *max = max.max(f64::from(v) / 100.0);
+                    }
+                }
             }
         }
     };
