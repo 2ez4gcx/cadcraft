@@ -179,7 +179,8 @@ pub(super) fn tables(tags: &[Tag], d: &mut Drawing, rx: &mut Rx) -> crate::Resul
                     continue;
                 }
                 linetype_names.insert(name.to_ascii_lowercase());
-                let (pattern, cut) = ltype_pattern(tg, &ltype_styles);
+                let (mut pattern, cut) = ltype_pattern(tg, &ltype_styles);
+                ltype_rotations(&mut pattern, rx.old_ltype_angles);
                 rx.linetypes_cut = rx.linetypes_cut.saturating_add(usize::from(cut));
                 d.linetypes.push(Linetype { name, description: t.s(3).unwrap_or_default(), pattern });
             }
@@ -498,10 +499,27 @@ fn vport_record(d: &mut Drawing, names: &mut ByName, t: &T, first_active: bool) 
     }
 }
 
+/// Turns a linetype's group 50 numbers, as read, into radians. They are in degrees, but a file an
+/// earlier CADCraft saved (`old`) has either its own radians or the untouched degrees of the file
+/// the linetype came from. A linetype comes from one of the two as a whole: with every number
+/// within a full turn it is taken as radians, which is what that version showed; one number beyond
+/// that is taken to show degrees. The exception: a `.lin` angle above 360 degrees, which the
+/// loader does not reduce, makes its linetype read as degrees.
+fn ltype_rotations(pattern: &mut [DashElement], old: bool) {
+    // A `.lin` angle of 360 is exactly a full turn.
+    if old && pattern.iter().all(|el| el.rotation.abs() <= std::f64::consts::TAU + 1e-9) {
+        return;
+    }
+    for el in pattern {
+        el.rotation = el.rotation.to_radians();
+    }
+}
+
 /// The dash elements of an LTYPE record with their embedded text and shapes (DXF Reference,
 /// LTYPE): each `49` length starts an element; `74` type flags (1 absolute rotation, 2 text,
-/// 4 shape), `75` shape number, `340` STYLE, `46` scale, `50` rotation (radians), `44`/`45`
-/// offset and `9` text follow it.
+/// 4 shape), `75` shape number, `340` STYLE, `46` scale, `50` rotation (degrees, like other angles
+/// of a DXF file, #2253; left as read here, see [`ltype_rotations`]), `44`/`45` offset and `9`
+/// text follow it.
 ///
 /// At most [`MAX_LINETYPE_ELEMENTS`] elements are read, the cap a `.lin` file has: the rest of
 /// the pattern, with the text and shapes of its elements, is dropped and `true` comes back so

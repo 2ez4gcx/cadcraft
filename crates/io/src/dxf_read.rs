@@ -54,6 +54,9 @@ struct BlockProps {
 #[derive(Default)]
 struct Rx {
     from_dwg: bool,
+    /// An earlier CADCraft saved the file, so its LTYPE angles may be radians
+    /// ([`old_ltype_angles`]).
+    old_ltype_angles: bool,
     /// STYLE record handle (upper case) → text style name.
     styles: HashMap<String, String>,
     /// BLOCK_RECORD handle (upper case) → block name.
@@ -294,6 +297,19 @@ fn saved_own_seed(secs: &[craft_dxf::SectionRef<'_>]) -> Option<Handle> {
     tags.iter().find(|t| t.code == 1).and_then(Tag::str_ref).and_then(|t| Handle::parse_hex(t.trim()))
 }
 
+/// Whether an earlier CADCraft saved the file: it registers CADCraft's application, as every
+/// save does, without the dictionary entry that says LTYPE angles are in degrees. Read before
+/// anything is placed: the LTYPE table comes before both.
+fn old_ltype_angles(secs: &[craft_dxf::SectionRef<'_>]) -> bool {
+    let marked =
+        secs.iter().any(|s| s.name == "OBJECTS" && s.tags.iter().any(|t| t.code == 3 && t.str_ref() == Some(crate::dxf_ext::LTYPE_DEGREES_KEY)));
+    !marked
+        && secs.iter().filter(|s| s.name == "TABLES").flat_map(|s| record_slices(s.tags)).any(|(kind, tags)| {
+            kind.as_str() == "APPID"
+                && tags.iter().any(|t| t.code == 2 && t.str_ref().is_some_and(|n| n.trim().eq_ignore_ascii_case(crate::dxf_ext::APP)))
+        })
+}
+
 /// Import DXF sections while sharing one materialized-table-cell budget and one hatch curve-point
 /// budget across blocks and entity sections. `entities_refused_past` is for tests (see `Rx`).
 fn read_budgeted(
@@ -332,6 +348,7 @@ fn read_budgeted(
         curves: hatch::CurvePoints { left: curve_points, cut: 0, given_back: 0 },
         entities_refused_past,
         from_dwg,
+        old_ltype_angles: old_ltype_angles(&secs),
         records_of: Some(HashMap::new()),
         control: control.clone(),
         records_total: secs.iter().filter(|s| RECORD_SECTIONS.contains(&s.name)).map(|s| s.tags.iter().filter(|t| t.code == 0).count()).sum(),
