@@ -74,7 +74,7 @@ fn write_tables(w: &mut W, plan: TableWritePlan<'_>) -> (HashMap<String, String>
             ltype_style_refs.push((w.t.len(), el.style.clone(), kind == 4));
             w.s(340, "0");
             w.f(46, el.scale);
-            w.f(50, el.rotation);
+            w.f(50, el.rotation.to_degrees());
             w.f(44, el.offset.x);
             w.f(45, el.offset.y);
             if let Some(t) = &el.text {
@@ -1994,6 +1994,7 @@ pub(super) fn tags_kept_for(
     // The drawing's own next handle: table records and objects are numbered above it, so
     // reading it back (instead of $HANDSEED) keeps their handles across saves (#495).
     xrecords.push((dxf_ext::HANDSEED_KEY.into(), w.h(), vec![format!("{:X}", d.handseed)]));
+    xrecords.push((dxf_ext::LTYPE_DEGREES_KEY.into(), w.h(), vec!["1".into()]));
     if let Some(name) = d.header.get("CMLEADERSTYLE").and_then(HVal::as_str) {
         xrecords.push((dxf_ext::MLEADER_STYLE_KEY.into(), w.h(), vec![name.to_string()]));
     }

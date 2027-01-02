@@ -60,6 +60,148 @@ fn linetype_text_and_shape_elements_round_trip() {
     assert!(r.text_styles.iter().all(|s| !s.name.is_empty()));
 }
 
+/// LTYPE group 50, the rotation of an element's text or shape, is in degrees (#2253).
+#[test]
+fn linetype_element_rotations_are_degrees_in_the_file() {
+    const DXF: &str = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n0\nLTYPE\n2\nUP\n73\n2\n49\n0.5\n74\n0\n49\n-0.2\n74\n2\n46\n0.1\n50\n90\n9\nX\n0\nENDTAB\n0\nENDSEC\n0\nEOF\n";
+    let d = read_dxf(DXF.as_bytes()).expect("read");
+    let rotation = d.linetype("UP").expect("UP").pattern[1].rotation;
+    assert!((rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{rotation}");
+    let written = write_dxf(&d);
+    let lines: Vec<&str> = written.lines().map(str::trim).collect();
+    let groups: Vec<(&str, &str)> = lines.chunks(2).filter_map(|p| Some((*p.first()?, *p.get(1)?))).collect();
+    let at = groups.iter().position(|g| *g == ("2", "UP")).expect("UP written");
+    let (_, degrees) = groups[at..].iter().find(|g| g.0 == "50").expect("group 50");
+    assert!(degrees.parse::<f64>().is_ok_and(|v| (v - 90.0).abs() < 1e-9), "{degrees}");
+}
+
+/// A DXF with one linetype `UP` whose text elements have these group 50 values. `appid`: an
+/// APPID table naming CADCraft, as every file it saved has; `mark`: the dictionary entry saying
+/// the values are degrees.
+fn ltype_file(values: &[&str], appid: bool, mark: bool) -> String {
+    let mut s = String::from("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n0\nLTYPE\n2\nUP\n73\n");
+    s += &format!("{}\n49\n0.5\n74\n0\n", values.len() + 1);
+    for v in values {
+        s += &format!("49\n-0.2\n74\n2\n46\n0.1\n50\n{v}\n9\nX\n");
+    }
+    s += "0\nENDTAB\n";
+    if appid {
+        s += "0\nTABLE\n2\nAPPID\n0\nAPPID\n2\nCADCRAFT\n70\n0\n0\nENDTAB\n";
+    }
+    s += "0\nENDSEC\n";
+    if mark {
+        s += "0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\nC\n3\nCADCRAFT_LTYPEDEGREES\n350\nD\n0\nXRECORD\n5\nD\n1\n1\n0\nENDSEC\n";
+    }
+    s + "0\nEOF\n"
+}
+
+/// The rotations of `UP`'s text elements, in degrees.
+fn up_degrees(d: &Drawing) -> Vec<f64> {
+    d.linetype("UP").expect("UP").pattern.iter().filter(|e| e.text.is_some()).map(|e| e.rotation.to_degrees()).collect()
+}
+
+fn assert_degrees(d: &Drawing, expected: &[f64], what: &str) {
+    let got = up_degrees(d);
+    assert!(got.len() == expected.len() && got.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-7), "{what}: {got:?}, expected {expected:?}");
+}
+
+/// Files saved by an earlier CADCraft hold radians, or the untouched degrees of another
+/// program's file: a linetype with every value within a full turn, or the radians of whole
+/// degrees, is taken as radians, one with any other value as degrees.
+#[test]
+fn an_earlier_cadcraft_files_linetype_angles_are_kept() {
+    let cases: [(&[&str], &[f64]); 5] = [
+        (&["1.5707963267948966", "-1.5707963267948966", "6.283185307179586"], &[90.0, -90.0, 360.0]),
+        // A `.lin` angle of 450, beyond a full turn: radians of whole degrees.
+        (&["7.853981633974483", "1.5707963267948966"], &[450.0, 90.0]),
+        // Written by hand, so degrees: it is not the radians of whole degrees.
+        (&["7.85"], &[7.85]),
+        (&["90", "-45"], &[90.0, -45.0]),
+        // The 90 shows that the linetype is another program's, so 1.57 is degrees too.
+        (&["1.57", "90"], &[1.57, 90.0]),
+    ];
+    for (values, expected) in cases {
+        let d = read_dxf(ltype_file(values, true, false).as_bytes()).expect("read");
+        assert_degrees(&d, expected, "old file");
+        let saved = write_dxf(&d);
+        assert!(saved.contains("CADCRAFT_LTYPEDEGREES"));
+        assert_degrees(&read_dxf(saved.as_bytes()).expect("reopen"), expected, "saved again");
+    }
+}
+
+#[test]
+fn a_small_linetype_angle_is_degrees_unless_an_earlier_cadcraft_wrote_it() {
+    for (appid, mark) in [(false, false), (true, true), (false, true)] {
+        let d = read_dxf(ltype_file(&["5"], appid, mark).as_bytes()).expect("read");
+        assert_degrees(&d, &[5.0], &format!("appid {appid}, mark {mark}"));
+    }
+}
+
+#[test]
+fn a_small_linetype_angle_survives_every_dxf_version_and_the_recovery_file() {
+    let d = read_dxf(ltype_file(&["5"], false, false).as_bytes()).expect("read");
+    for version in cadcraft_io::Version::ALL {
+        for binary in [false, true] {
+            let bytes = cadcraft_io::write_with(&d, "a.dxf", &cadcraft_io::SaveOptions { version: Some(version), binary }).expect("write");
+            let r = cadcraft_io::read(&bytes, "a.dxf").expect("read");
+            assert_degrees(&r, &[5.0], &format!("{version:?}, binary {binary}"));
+        }
+    }
+    let bytes = cadcraft_io::write_recovery(&d).expect("recovery");
+    assert_degrees(&cadcraft_io::read(&bytes, "recovery.dxf").expect("read"), &[5.0], "recovery");
+}
+
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_small_linetype_angle_survives_every_dwg_version() {
+    cadcraft_io::dwg_worker::allow_in_process();
+    let d = read_dxf(ltype_file(&["5"], false, false).as_bytes()).expect("read");
+    for version in cadcraft_io::Version::ALL {
+        if version < cadcraft_io::Version::R2000 {
+            continue;
+        }
+        let bytes = cadcraft_io::write_with(&d, "a.dwg", &cadcraft_io::SaveOptions { version: Some(version), binary: false }).expect("write");
+        assert_degrees(&cadcraft_io::read(&bytes, "a.dwg").expect("read"), &[5.0], &format!("{version:?}"));
+    }
+}
+
+/// An earlier CADCraft's DWG holds the file's number as degrees natively: radians taken as a
+/// small angle. Made as that build made it: its DXF, without the mark, through the DWG codec.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn an_earlier_cadcraft_dwgs_linetype_angles_are_kept() {
+    cadcraft_io::dwg_worker::allow_in_process();
+    assert_old_dwg(["1.5707963267948966", "-1.5707963267948966"], [90.0, -90.0]);
+    assert_old_dwg(["90", "5"], [90.0, 5.0]);
+}
+
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+fn assert_old_dwg(old_values: [&str; 2], expected: [f64; 2]) {
+    let d = read_dxf(ltype_file(&["11", "12"], false, false).as_bytes()).expect("read");
+    let text = write_dxf(&d);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut values = old_values.into_iter();
+    let (mut old, mut skip_handle) = (String::new(), false);
+    for pair in lines.chunks(2) {
+        let (code, mut value) = (pair[0], pair[1]);
+        // The mark's key and the pointer after it.
+        if (code, value) == ("3", "CADCRAFT_LTYPEDEGREES") {
+            skip_handle = true;
+            continue;
+        }
+        if std::mem::take(&mut skip_handle) {
+            continue;
+        }
+        if code == "50" && value.parse::<f64>().is_ok_and(|v| (v - 11.0).abs() < 1e-6 || (v - 12.0).abs() < 1e-6) {
+            value = values.next().expect("two elements");
+        }
+        old += &format!("{code}\n{value}\n");
+    }
+    assert!(values.next().is_none() && !old.contains("CADCRAFT_LTYPEDEGREES"));
+    let (bytes, _) = craft_dwg::encode_kept_noted(old.as_bytes(), cadcraft_io::Version::R2018.code(), None).expect("encode");
+    assert_degrees(&cadcraft_io::read(&bytes, "old.dwg").expect("read"), &expected, "old DWG");
+}
+
 #[test]
 fn multileader_styles_and_current_style_round_trip() {
     let mut d = Drawing::new_imperial();
