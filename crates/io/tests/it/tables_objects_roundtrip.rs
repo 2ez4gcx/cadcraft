@@ -106,12 +106,16 @@ fn assert_degrees(d: &Drawing, expected: &[f64], what: &str) {
 }
 
 /// Files saved by an earlier CADCraft hold radians, or the untouched degrees of another
-/// program's file: a linetype with every value within a full turn is taken as radians, one with
-/// any value beyond it as degrees.
+/// program's file: a linetype with every value within a full turn, or the radians of whole
+/// degrees, is taken as radians, one with any other value as degrees.
 #[test]
 fn an_earlier_cadcraft_files_linetype_angles_are_kept() {
-    let cases: [(&[&str], &[f64]); 3] = [
+    let cases: [(&[&str], &[f64]); 5] = [
         (&["1.5707963267948966", "-1.5707963267948966", "6.283185307179586"], &[90.0, -90.0, 360.0]),
+        // A `.lin` angle of 450, beyond a full turn: radians of whole degrees.
+        (&["7.853981633974483", "1.5707963267948966"], &[450.0, 90.0]),
+        // Written by hand, so degrees: it is not the radians of whole degrees.
+        (&["7.85"], &[7.85]),
         (&["90", "-45"], &[90.0, -45.0]),
         // The 90 shows that the linetype is another program's, so 1.57 is degrees too.
         (&["1.57", "90"], &[1.57, 90.0]),
@@ -150,6 +154,7 @@ fn a_small_linetype_angle_survives_every_dxf_version_and_the_recovery_file() {
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
 fn a_small_linetype_angle_survives_every_dwg_version() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let d = read_dxf(ltype_file(&["5"], false, false).as_bytes()).expect("read");
     for version in cadcraft_io::Version::ALL {
         if version < cadcraft_io::Version::R2000 {
@@ -165,6 +170,7 @@ fn a_small_linetype_angle_survives_every_dwg_version() {
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
 fn an_earlier_cadcraft_dwgs_linetype_angles_are_kept() {
+    cadcraft_io::dwg_worker::allow_in_process();
     assert_old_dwg(["1.5707963267948966", "-1.5707963267948966"], [90.0, -90.0]);
     assert_old_dwg(["90", "5"], [90.0, 5.0]);
 }

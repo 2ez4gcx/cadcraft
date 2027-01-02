@@ -502,12 +502,15 @@ fn vport_record(d: &mut Drawing, names: &mut ByName, t: &T, first_active: bool) 
 /// Turns a linetype's group 50 numbers, as read, into radians. They are in degrees, but a file an
 /// earlier CADCraft saved (`old`) has either its own radians or the untouched degrees of the file
 /// the linetype came from. A linetype comes from one of the two as a whole: with every number
-/// within a full turn it is taken as radians, which is what that version showed; one number beyond
-/// that is taken to show degrees. The exception: a `.lin` angle above 360 degrees, which the
-/// loader does not reduce, makes its linetype read as degrees.
+/// within a full turn, or the radians of a whole number of degrees, it is taken as radians, which
+/// is what that version showed; any other number is taken to show degrees. The exception: a `.lin`
+/// angle beyond 360 degrees that is not a whole number of degrees, which the loader does not
+/// reduce, makes its linetype read as degrees.
 fn ltype_rotations(pattern: &mut [DashElement], old: bool) {
-    // A `.lin` angle of 360 is exactly a full turn.
-    if old && pattern.iter().all(|el| el.rotation.abs() <= std::f64::consts::TAU + 1e-9) {
+    // A `.lin` angle of 360 is exactly a full turn. One beyond it (450) is still the radians of
+    // whole degrees, which a degree value written by hand is not.
+    let radians = |r: f64| r.abs() <= std::f64::consts::TAU + 1e-9 || (r.to_degrees() - r.to_degrees().round()).abs() < 1e-7;
+    if old && pattern.iter().all(|el| radians(el.rotation)) {
         return;
     }
     for el in pattern {
