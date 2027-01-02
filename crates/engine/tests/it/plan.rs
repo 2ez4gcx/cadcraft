@@ -238,3 +238,36 @@ fn in_a_routine_u_takes_back_one_view_turn_at_a_time() {
         assert!(level(view(&s).twist, 30.0), "{turn}, Model tab: the view stays turned");
     }
 }
+
+#[test]
+fn a_routine_started_in_dview_does_not_take_back_what_was_drawn_meanwhile() {
+    let (mut s, h) = layout_session();
+    s.execute("mspace", &json!({ "handle": h.hex() })).unwrap();
+    for typed in ["dview", "", "tw", "-30", "pa"] {
+        s.cmdline(typed).unwrap();
+    }
+    let lines = s.doc().unwrap().model.len();
+    for y in [1, 2] {
+        s.execute("line", &json!({ "points": [[0, y], [5, y]] })).unwrap();
+    }
+    // The routine leaves the pan, ends DVIEW and takes one step back: the last line alone.
+    s.cmdline(r#"(progn (command "" "") (command "U"))"#).unwrap();
+    assert!(s.current_prompt().is_none());
+    assert_eq!(s.doc().unwrap().model.len(), lines + 1);
+    assert!(level(vp(&s, h).twist, 30.0), "viewport twist {}", vp(&s, h).twist.to_degrees());
+}
+
+#[test]
+fn a_saved_name_can_be_typed_in_quotes_as_at_the_ucs_prompts() {
+    for name in ["North Wall", "'Wall"] {
+        let mut s = session();
+        turn_ucs(&mut s, 30.0);
+        s.execute("ucs", &json!({ "option": "named", "action": "save", "name": name })).unwrap();
+        turn_ucs(&mut s, 30.0);
+        for typed in ["plan".to_string(), "u".to_string(), format!("\"{name}\"")] {
+            s.cmdline(&typed).unwrap();
+        }
+        assert!(s.current_prompt().is_none(), "{name}");
+        assert!(level(view(&s).twist, 30.0), "{name}: twist {}", view(&s).twist.to_degrees());
+    }
+}

@@ -107,7 +107,7 @@ impl Interactive for PlanM {
     fn prompt(&self, _s: &Session) -> Prompt {
         match self.stage {
             Stage::Option => Prompt::new("Enter an option", Accept::TEXT).kw(&["Current", "Ucs", "World"]).default("Current"),
-            Stage::Name => Prompt::new("Enter name of UCS", Accept::TEXT).kw(&["?"]),
+            Stage::Name => Prompt::new("Enter name of UCS", Accept::TEXT).quoted_name().kw(&["?"]),
         }
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
