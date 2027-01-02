@@ -180,6 +180,7 @@ mod layerp_renamed_linetype;
 mod layiso_prompts;
 mod layoff_repeat;
 mod layout_extents_sheet_viewport;
+mod layout_plot_transparency;
 mod layout_prompts;
 mod layout_template;
 mod layuniso_keeps_changes;

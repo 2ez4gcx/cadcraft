@@ -529,6 +529,64 @@ pub(crate) fn xdata<'a>(tags: &'a [Tag], app: &str) -> &'a [Tag] {
     rest.get(..end).unwrap_or(&[])
 }
 
+/// The registered application whose extended data on a LAYOUT object holds the "Plot
+/// transparency" option, as a 1071 of 1. It is not one of the plot layout flags (group 70).
+/// Source: the comment in ezdxf's `src/ezdxf/entities/layout.py`.
+pub(crate) const PLOT_TRANSPARENCY_APP: &str = "PLOTTRANSPARENCY";
+
+/// Whether a [`PLOT_TRANSPARENCY_APP`] record can be kept and written back: group codes of 1000
+/// and up; values that parse as their code's number (a real finite, a 1060 to 1070 an `i16`, a
+/// 1071 an `i32`; a binary DXF save refuses an integer group with non-numeric text); balanced
+/// `1002` braces; at most [`cadcraft_doc::MAX_XDATA_GROUPS`] groups.
+pub(crate) fn plot_transparency_record_ok(record: &[cadcraft_doc::RawTag]) -> bool {
+    let mut depth = 0usize;
+    for t in record {
+        let value = t.value.trim();
+        let ok = match t.code {
+            1002 if value == "{" => {
+                depth += 1;
+                true
+            }
+            1002 if value == "}" => match depth.checked_sub(1) {
+                Some(outer) => {
+                    depth = outer;
+                    true
+                }
+                None => false,
+            },
+            1010..=1059 => value.parse::<f64>().is_ok_and(f64::is_finite),
+            1060..=1070 => value.parse::<i16>().is_ok(),
+            1071 => value.parse::<i32>().is_ok(),
+            code => code >= 1000,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    depth == 0 && record.len() <= cadcraft_doc::MAX_XDATA_GROUPS
+}
+
+/// Where the option is in the groups of a [`PLOT_TRANSPARENCY_APP`] record: its 1071s that are
+/// not inside a `1002` list.
+pub(crate) fn plot_transparency_groups(record: &[cadcraft_doc::RawTag]) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut out = Vec::new();
+    for (i, t) in record.iter().enumerate() {
+        match (t.code, t.value.trim()) {
+            (1002, "{") => depth += 1,
+            (1002, "}") => depth = depth.saturating_sub(1),
+            (1071, _) if depth == 0 => out.push(i),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether one of the groups [`plot_transparency_groups`] finds turns the option on.
+pub(crate) fn plot_transparency_on(record: &[cadcraft_doc::RawTag]) -> bool {
+    plot_transparency_groups(record).into_iter().any(|i| record.get(i).is_some_and(|t| t.value.trim().parse::<i64>().is_ok_and(|v| v != 0)))
+}
+
 /// Whether xdata group `t` is the string `name` (any case): what names a list when a `1002 {`
 /// follows it.
 fn is_list_name(t: &Tag, name: &str) -> bool {
