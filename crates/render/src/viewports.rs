@@ -131,6 +131,8 @@ pub(crate) fn contents(b: &mut Builder, d: &Drawing, (handle, vp): (Handle, &cad
         return;
     }
     let s = vp.scale();
+    // Shared by the build's viewports: read before one viewport's overrides change the layers.
+    let widest = b.styles.filter(|t| t.shapes_lines() && b.opts.lineweights).map(|t| t.widest_mm(d));
     // A viewport some drawing view names shows only its own views; one that none names, such as
     // a viewport made or copied later, shows them all.
     let views_of = d.viewport_has_views(handle).then_some(handle);
@@ -142,7 +144,11 @@ pub(crate) fn contents(b: &mut Builder, d: &Drawing, (handle, vp): (Handle, &cad
     // The model box the area covers (turned, with a twist), with slack: entity bounds are
     // approximate (text, dimensions).
     let mbox = Bounds2::from_points(area.corners().map(|p| vp.paper_to_model(p)));
-    let win = mbox.expand(mbox.width().max(mbox.height()) * 0.05);
+    // A wide line a plot style draws as an outline reaches into the area from outside it: by half
+    // the drawing's widest lineweight, and at a sharp join by the miter limit as far.
+    let mm = unit_mm * b.opts.plot_scale;
+    let reach = widest.filter(|_| mm.is_finite() && mm > 0.0).map_or(0.0, |w| w / 2.0 * pen::MITER_LIMIT / mm / s);
+    let win = mbox.expand(mbox.width().max(mbox.height()) * 0.05 + reach);
     // Block contents are culled to the same window, on paper: the model box of a viewport far from
     // the origin can lose its size to rounding (both x edges of a 1 x 1 area at 1e16 are 1e16), and
     // the window mapped back then misses what the clip would keep. A window that does not cover
