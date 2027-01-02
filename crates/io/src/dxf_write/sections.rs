@@ -1993,6 +1993,7 @@ pub(super) fn tags_kept_for(
     // The drawing's own next handle: table records and objects are numbered above it, so
     // reading it back (instead of $HANDSEED) keeps their handles across saves (#495).
     xrecords.push((dxf_ext::HANDSEED_KEY.into(), w.h(), vec![format!("{:X}", d.handseed)]));
+    xrecords.push((dxf_ext::LTYPE_DEGREES_KEY.into(), w.h(), vec!["1".into()]));
     if let Some(name) = d.header.get("CMLEADERSTYLE").and_then(HVal::as_str) {
         xrecords.push((dxf_ext::MLEADER_STYLE_KEY.into(), w.h(), vec![name.to_string()]));
     }

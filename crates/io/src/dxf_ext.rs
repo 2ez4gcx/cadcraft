@@ -36,6 +36,10 @@ pub(crate) const PLOT_STYLE_NAMES_KEY: &str = "ACAD_PLOTSTYLENAME";
 pub(crate) const PLOT_SETTINGS_KEY: &str = "ACAD_PLOTSETTINGS";
 /// Named-object-dictionary key of the XRECORD holding the drawing's next entity handle (hex).
 pub(crate) const HANDSEED_KEY: &str = "CADCRAFT_HANDSEED";
+/// Named-object-dictionary key of the XRECORD every save has to say that LTYPE group 50 is in
+/// degrees. Earlier versions wrote radians there; they drop a `CADCRAFT` key they don't know, so
+/// the mark never outlives a save of theirs.
+pub(crate) const LTYPE_DEGREES_KEY: &str = "CADCRAFT_LTYPEDEGREES";
 /// Named-object-dictionary key of the XRECORD holding the current multileader style.
 pub(crate) const MLEADER_STYLE_KEY: &str = "CADCRAFT_MLEADERSTYLE";
 /// Named-object-dictionary key of the XRECORD holding model space's current UCS name ($UCSNAME,
