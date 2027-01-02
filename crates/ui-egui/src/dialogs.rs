@@ -283,10 +283,13 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     }
 }
 
-/// Drafting Settings window: snap/grid modes and spacing, isometric snap, polar tracking and object snaps, editing the session settings directly.
+/// Shows snap and grid settings. The object snap filters use SETVAR, the same path as the
+/// command line and profile settings.
 fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let settings = app.session.drafting_settings();
     let (mut snapunit, mut gridunit) = (settings.snapunit, settings.gridunit);
+    let before_osoptions = settings.object_snap_options();
+    let mut osoptions = before_osoptions;
     let dialog = Dialog::new(crate::tl!("Drafting Settings")).least_width(craft::ui::contract::LeastWidth::Points(386)).opened(Bind::bound(open));
     tool(ctx, egui::Id::unique("Drafting Settings"), dialog, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -421,6 +424,8 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                     }
                 }
             });
+            ui.add_space(8.0);
+            object_snap_filters(ui, &mut osoptions);
             rule(ui);
             Checkbox::new(Bind::bound(&mut s.dynmode)).label(crate::tl!("Enable Dynamic Input (F12)")).show(ui);
             // Pointer input format for second and next points (DYNPIFORMAT, DYNPICOORDS).
@@ -446,6 +451,9 @@ fn dsettings(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             Checkbox::new(Bind::bound(&mut s.orthomode)).label(crate::tl!("Ortho (F8)")).show(ui);
         })
     });
+    if osoptions != before_osoptions {
+        let _ = app.run("setvar", json!({"name": "OSOPTIONS", "value": osoptions}));
+    }
     // Drawing edits go through the same command as the CLI, including dirty state and undo.
     for (name, before, after) in [("SNAPUNIT", settings.snapunit, snapunit), ("GRIDUNIT", settings.gridunit, gridunit)] {
         if before != after {
@@ -488,6 +496,22 @@ fn check_additional_angles(text: &str) -> craft::ui::contract::Validity<String> 
     match parse_additional_angles(text) {
         Ok(_) => craft::ui::contract::Validity::Ok,
         Err(error) => craft::ui::contract::Validity::Error(craft::ui::runtime::env::Message::new(error)),
+    }
+}
+
+/// Edits the two supported filter bits and preserves the reserved dynamic UCS bit.
+fn object_snap_filters(ui: &mut egui::Ui, osoptions: &mut u8) {
+    use cadcraft_engine::snap::options::{IGNORE_DIM_ENDS, IGNORE_HATCH};
+
+    for (bit, label) in
+        [(IGNORE_HATCH, crate::tl!("Ignore hatch objects")), (IGNORE_DIM_ENDS, crate::tl!("Ignore dimension extension-line endpoints"))]
+    {
+        let before = *osoptions & bit != 0;
+        let mut ignore = before;
+        Checkbox::new(Bind::bound(&mut ignore)).label(label).show(ui);
+        if ignore != before {
+            *osoptions ^= bit;
+        }
     }
 }
 

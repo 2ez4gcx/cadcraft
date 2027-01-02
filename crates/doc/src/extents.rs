@@ -1208,24 +1208,28 @@ fn bounds_in<'a>(
             if dm.user_text_pos {
                 b.add(dm.text_mid.xy());
             }
-            // Room for text and arrows.
+            // Room for text, arrows and extension-line tips. In particular DIMEXE can be
+            // larger than the text padding; omitting it makes small-aperture snaps miss tips.
             // The same scale the dimension's geometry uses.
-            let th = d
+            let padding = d
                 .dim_style(&dm.style)
                 .map(|s| {
                     let s = s.with_overrides(&dm.overrides);
                     let scale = s.effective_scale(d.header.f64("DIMSCALE", 1.0));
-                    match d.text_style(&s.text_style).map_or(0.0, |t| t.height) {
+                    let reach = match d.text_style(&s.text_style).map_or(0.0, |t| t.height) {
                         // The text is drawn at the height its text style fixes, which DIMTXT and
                         // the scale don't change. The arrows are still scaled, and so is the reach
                         // of the extension lines past the dimension line, which has to fit in the
                         // 2.5 heights of room below.
                         fixed if fixed > 0.0 => fixed.max(s.arrow_size * scale).max(s.ext_extend * scale / 2.5),
                         _ => s.text_height * scale,
-                    }
+                    };
+                    (reach.abs() * 2.5).max(s.arrow_size.abs() * scale).max(s.ext_extend.abs() * scale).max(s.ext_offset.abs() * scale)
                 })
-                .unwrap_or(0.18 * d.header.f64("DIMSCALE", 1.0).max(1e-9));
-            b = b.expand(th * 2.5);
+                .unwrap_or(0.45 * d.header.f64("DIMSCALE", 1.0).max(1e-9));
+            if padding.is_finite() && padding >= 0.0 {
+                b = b.expand(padding);
+            }
             if let Some(blk) = dm.block.as_ref().and_then(|n| d.block(n))
                 && depth < MAX_BLOCK_DEPTH
             {

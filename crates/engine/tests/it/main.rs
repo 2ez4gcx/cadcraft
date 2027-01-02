@@ -253,6 +253,7 @@ mod open_on_layout;
 mod options_profile;
 mod orient_fit_text;
 mod osnap_opened_drawings;
+mod osoptions;
 mod overkill;
 mod own_undo_outside_edit;
 mod parallel_display_list;

@@ -31,6 +31,7 @@ pub const PROFILE_VARS: &[&str] = &[
     "DYNDIGRIP",
     "DYNDIVIS",
     "OSNAPHATCH",
+    "OSOPTIONS",
     "LWDISPLAY",
     "QPMODE",
     "SELECTIONEFFECT",
@@ -97,6 +98,14 @@ pub fn profile(s: &Session) -> Value {
 /// The profile variables the drawing keeps in its header rather than in the session's settings.
 pub const DRAWING_VARS: &[&str] = &["SNAPUNIT", "GRIDUNIT", "LWDISPLAY"];
 
+/// Visits OSOPTIONS last within the first `limit` entries so its hatch bit wins over OSNAPHATCH
+/// regardless of key casing or order.
+fn profile_entries(values: &Map<String, Value>, limit: usize) -> impl Iterator<Item = (&String, &Value)> {
+    let entries = || values.iter().take(limit);
+    let is_osoptions = |name: &str| name.trim().eq_ignore_ascii_case("OSOPTIONS");
+    entries().filter(move |(name, _)| !is_osoptions(name)).chain(entries().filter(move |(name, _)| is_osoptions(name)))
+}
+
 /// Set the profile variables named in `values` (an object; other keys are refused). All or
 /// nothing: one bad name or value leaves every setting, and the drawing, as they were.
 /// A change to drawing spacing must wait for an interactive command or paused LISP routine to finish.
@@ -113,7 +122,7 @@ pub fn apply(s: &mut Session, values: &Value) -> Result<()> {
             st.doc = doc.clone();
         }
     };
-    for (name, v) in obj {
+    for (name, v) in profile_entries(obj, obj.len()) {
         if !is_profile_var(name) {
             put_back(s);
             return Err(bad("options", format!("{name} is not a profile setting")));
@@ -147,7 +156,7 @@ pub fn apply(s: &mut Session, values: &Value) -> Result<()> {
 /// skipped (an old or hand-edited profile never stops the app from starting).
 pub fn restore(s: &mut Session, saved: &Value) {
     let Some(obj) = saved.as_object() else { return };
-    for (name, v) in obj.iter().take(MAX_ENTRIES) {
+    for (name, v) in profile_entries(obj, MAX_ENTRIES) {
         // Profiles saved by older versions hold LWDISPLAY, which is now the drawing's own.
         if is_profile_var(name) && !name.trim().eq_ignore_ascii_case("LWDISPLAY") {
             let before = s.settings.clone();
@@ -177,6 +186,7 @@ pub fn reset(s: &mut Session) {
     st.dynpi_cartesian = d.dynpi_cartesian;
     st.dynpi_absolute = d.dynpi_absolute;
     st.osnaphatch = d.osnaphatch;
+    st.osoptions = d.osoptions;
     st.qpmode = d.qpmode;
     st.pickbox = d.pickbox;
     st.aperture = d.aperture;

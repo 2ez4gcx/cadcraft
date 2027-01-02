@@ -1097,3 +1097,5 @@
 	Scroll tabs left	Register nach links blättern
 	Scroll tabs right	Register nach rechts blättern
 	Exit	Beenden
+	Ignore hatch objects	Schraffurobjekte ignorieren
+	Ignore dimension extension-line endpoints	Endpunkte von Maßhilfslinien ignorieren

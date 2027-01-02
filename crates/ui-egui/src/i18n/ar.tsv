@@ -2988,3 +2988,5 @@ menu	View	عرض
 	{sheet} (exports only this sheet)	{sheet} (تُصدَّر هذه الورقة فقط)
 	{sheet} (prints only this sheet)	{sheet} (تُطبع هذه الورقة فقط)
 	{style} (annotative)	{style} (توضيحي)
+	Ignore hatch objects	تجاهل كائنات التهشير
+	Ignore dimension extension-line endpoints	تجاهل نقاط نهاية خطوط امتداد الأبعاد
