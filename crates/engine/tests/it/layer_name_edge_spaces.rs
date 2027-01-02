@@ -454,3 +454,44 @@ fn a_spaced_name_in_another_case_does_not_make_a_second_layer() {
     assert!(e.contains("already exists"), "{e}");
     assert_eq!(layers(&s), before);
 }
+
+/// The Name option removes what it takes, so a spaced name only the trimmed twin answers to is
+/// refused there too, and a second removal cannot take the twin. Spaces around a comma separate.
+#[test]
+fn the_name_prompt_does_not_take_the_twin_of_a_spaced_name() {
+    for cmd in ["laydel", "laymrg"] {
+        let mut s = Session::new();
+        s.execute("layer.new", &json!({ "name": "DEMO" })).unwrap();
+        s.execute("layer.new", &json!({ "name": "OTHER" })).unwrap();
+        let before = layers(&s);
+        s.start(cmd).unwrap();
+        s.input(Input::Keyword("Name".into())).unwrap();
+        s.input(Input::Text("DEMO ".into())).unwrap();
+        assert!(s.log.iter().any(|l| l.contains("no layer `DEMO `; the drawing has `DEMO`")), "{cmd}: {:?}", s.log);
+        s.input(Input::Enter).unwrap();
+        assert!(s.running.is_none(), "{cmd}: nothing was selected, so Enter ends it");
+        assert_eq!(layers(&s), before, "{cmd}");
+    }
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({ "name": "DEMO" })).unwrap();
+    s.execute("layer.new", &json!({ "name": "OTHER" })).unwrap();
+    s.start("laydel").unwrap();
+    s.input(Input::Keyword("Name".into())).unwrap();
+    s.input(Input::Text("OTHER , DEMO".into())).unwrap();
+    s.input(Input::Enter).unwrap();
+    s.cmdline("y").unwrap();
+    assert!(!layers(&s).iter().any(|n| n == "DEMO" || n == "OTHER"), "{:?}", layers(&s));
+}
+
+/// Trimming a name for an object finds the layer that differs from it only in letter case.
+#[test]
+fn a_spaced_name_in_another_case_takes_the_layer_the_drawing_has() {
+    codec();
+    let mut s = Session::new();
+    s.execute("layer.new", &json!({ "name": "démo" })).unwrap();
+    s.settings.dimlayer = "DÉMO ".into();
+    s.execute("dimlinear", &json!({ "p1": [0, 0], "p2": [10, 0], "at": [5, 5] })).unwrap();
+    s.cmdline("(entmake '((0 . \"LINE\") (8 . \"DÉMO \") (10 0.0 0.0 0.0) (11 1.0 0.0 0.0)))").unwrap();
+    assert!(!layers(&s).iter().any(|n| n == "DÉMO"), "{:?}", layers(&s));
+    assert_eq!(object_layers(&s), ["démo", "démo"]);
+}

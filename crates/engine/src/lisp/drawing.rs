@@ -1120,7 +1120,7 @@ pub fn entmake(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     let Ok(d) = ctx.s.doc_mut() else { return Ok(Flow::Value(Value::Nil)) };
     // A layer entmake names that doesn't exist yet is created, named without edge spaces as
     // LAYER names one. (A member of a block being defined keeps its name until ENDBLK.)
-    common.layer = d.new_layer_name(&common.layer).to_string();
+    common.layer = d.object_layer_name(&common.layer);
     d.ensure_layer(&common.layer);
     let xdata = common.xdata.clone();
     match d.add(&space, common, kind) {
@@ -1340,7 +1340,7 @@ fn end_block(ctx: &mut Ctx<'_>) -> Value {
     for mut e in ents {
         // The layer can have been renamed or removed since the member was listed: one made here
         // loses edge spaces, as any new name does.
-        e.common.layer = d.new_layer_name(&e.common.layer).to_string();
+        e.common.layer = d.object_layer_name(&e.common.layer);
         d.ensure_layer(&e.common.layer);
         e.handle = d.new_handle();
         b.entities.push(e);
@@ -1628,7 +1628,7 @@ pub fn entmod(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
         }
     }
     let Ok(d) = ctx.s.doc_mut() else { return Ok(Flow::Value(Value::Nil)) };
-    common.layer = d.new_layer_name(&common.layer).to_string();
+    common.layer = d.object_layer_name(&common.layer);
     d.ensure_layer(&common.layer);
     let ok = d
         .modify_entity(h, |e| {

@@ -480,6 +480,11 @@ impl LayerRemove {
 
     fn add_source(&mut self, s: &mut Session, name: &str) {
         let Some(d) = s.try_doc() else { return };
+        // A source is removed, so as in the JSON form it is taken only as the drawing spells it.
+        if let Some(why) = spaced_name_miss(d, name) {
+            s.echo(why);
+            return;
+        }
         let Some(l) = d.layer(d.new_layer_name(name)) else {
             s.echo(format!("Layer \"{}\" not found.", name.trim()));
             return;
@@ -614,8 +619,19 @@ impl Interactive for LayerRemove {
             (Stage::SourceName, Input::Text(t) | Input::Keyword(t)) => {
                 // Layer names never contain commas: a list adds each one. Each goes as typed, so a
                 // file's spaced name finds its own layer first.
-                for n in t.split(',').filter(|n| !n.trim().is_empty()).take(1000) {
-                    self.add_source(s, n);
+                let last = t.matches(',').count();
+                for (i, n) in t.split(',').enumerate().filter(|(_, n)| !n.trim().is_empty()).take(1000) {
+                    // Spaces around a comma separate, unless a layer is spelled with them.
+                    let mut name = n;
+                    if s.try_doc().is_some_and(|d| d.layer(n).is_none()) {
+                        if i > 0 {
+                            name = name.trim_start();
+                        }
+                        if i < last {
+                            name = name.trim_end();
+                        }
+                    }
+                    self.add_source(s, name);
                 }
                 self.stage = Stage::Source;
             }
