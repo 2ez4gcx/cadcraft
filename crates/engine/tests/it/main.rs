@@ -268,6 +268,7 @@ mod pedit_splinedit;
 mod pick_text;
 mod pickdrag;
 mod picture_grips;
+mod plan;
 mod pline_arc_xline_options;
 mod plot_offset_reset;
 mod plot_styles;

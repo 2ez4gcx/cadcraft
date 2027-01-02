@@ -130,21 +130,32 @@ pub(crate) fn will_record_viewport_edit(s: &Session, run: &crate::Running) -> bo
     old != viewport_twist(s, h)
 }
 
-/// Record a layout viewport's twist change as one undo step, `before` being the drawing (and
-/// selection) before it. Nothing when the twist did not change, and nothing inside a LISP routine
-/// (its own single step holds it).
-pub(super) fn record_viewport_edit(s: &mut Session, before: (Arc<cadcraft_doc::Drawing>, Vec<Handle>), h: Handle) -> Result<()> {
+/// Record a layout viewport's twist change as one undo step labelled `label`, `before` being the
+/// drawing (and selection) before it. Nothing when the twist did not change. A command a LISP
+/// routine runs gives its step to the routine, which keeps it for U inside it. The command the
+/// routine was started in is not one of those: its change records nothing here, so that U inside
+/// the routine cannot take back what was drawn while that command waited.
+pub(super) fn record_viewport_edit(s: &mut Session, before: (Arc<cadcraft_doc::Drawing>, Vec<Handle>), h: Handle, label: &str) -> Result<()> {
     let old = before.0.entity(h).and_then(|e| match &e.kind {
         EntityKind::Viewport(vp) => Some(vp.view_twist()),
         _ => None,
     });
-    if old == viewport_twist(s, h) || s.lisp_groups_undo() {
+    if old == viewport_twist(s, h) {
         return Ok(());
     }
+    let in_routine = s.lisp_groups_undo();
+    let host = s.lisp_has_host_command();
     let st = s.state_mut()?;
     if !Arc::ptr_eq(&before.0, &st.doc) {
-        st.push_undo(Snapshot { label: "DView".into(), doc: before.0, selection: before.1 });
         st.revision += 1;
+        let snap = Snapshot { label: label.into(), doc: before.0, selection: before.1 };
+        if host {
+            // As on main: nothing inside the routine for the command it was started in.
+        } else if in_routine {
+            s.lisp_record_step(snap);
+        } else {
+            st.push_undo(snap);
+        }
     }
     Ok(())
 }
@@ -170,7 +181,7 @@ fn record_parked_viewport_edit(s: &mut Session, drawing: u64, before: (Arc<cadcr
 }
 
 /// The drawing and selection now, for [`record_viewport_edit`].
-fn snapshot(s: &Session) -> Result<(Arc<cadcraft_doc::Drawing>, Vec<Handle>)> {
+pub(super) fn snapshot(s: &Session) -> Result<(Arc<cadcraft_doc::Drawing>, Vec<Handle>)> {
     let st = s.state()?;
     Ok((st.doc.clone(), st.selection.clone()))
 }
@@ -181,7 +192,7 @@ fn run_dview(s: &mut Session, p: &Value) -> Result<Value> {
     let before = snapshot(s)?;
     set_twist(s, t, deg.to_radians())?;
     if let Target::Viewport(h) = t {
-        record_viewport_edit(s, before, h)?;
+        record_viewport_edit(s, before, h, "DView")?;
     }
     let v = s.state()?.view();
     Ok(json!({ "twist": v.twist.to_degrees() }))
@@ -295,7 +306,7 @@ impl DviewM {
     fn end(&mut self, s: &mut Session) -> Result<()> {
         if let (Some(Target::Viewport(h)), Some(before)) = (self.target, self.before.take()) {
             if s.state()?.shown_drawing_id == self.drawing {
-                record_viewport_edit(s, before, h)?;
+                record_viewport_edit(s, before, h, "DView")?;
             } else {
                 record_parked_viewport_edit(s, self.drawing, before, h)?;
             }
