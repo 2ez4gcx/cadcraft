@@ -205,7 +205,11 @@ fn write_tables(w: &mut W, plan: TableWritePlan<'_>) -> (HashMap<String, String>
             *t = Tag::s(345, h);
         }
     }
-    let apps = ["ACAD", dxf_ext::APP, "AcadAnnotative", dxf_ext::LAYER_TRANSPARENCY_APP, dxf_ext::LAYER_DESCRIPTION_APP];
+    let mut apps = vec!["ACAD", dxf_ext::APP, "AcadAnnotative", dxf_ext::LAYER_TRANSPARENCY_APP, dxf_ext::LAYER_DESCRIPTION_APP];
+    // Listed only when a layout has this record; an APPID the file read had is kept by `finish`.
+    if d.model_page.iter().chain(d.layouts.iter().map(|l| &l.page)).any(|page| !transparency_record(page).is_empty()) {
+        apps.push(dxf_ext::PLOT_TRANSPARENCY_APP);
+    }
     let th = table_head(w, "APPID", apps.len());
     for app in apps {
         record_head(w, "APPID", &th, "AcDbRegAppTableRecord");
@@ -745,6 +749,34 @@ fn write_layout_data(w: &mut W, d: &Drawing, ucs_names: &dxf_ext::UcsNames<'_>, 
             w.s(1002, "}");
         }
     }
+    let transparency = transparency_record(page);
+    if !transparency.is_empty() {
+        w.s(1001, dxf_ext::PLOT_TRANSPARENCY_APP);
+        for t in transparency {
+            w.s(t.code, &t.value);
+        }
+    }
+}
+
+/// The groups of the layout's `PLOTTRANSPARENCY` xdata: the file's own, unchanged while they
+/// agree with the page. Else the option is turned on with a 1071 of 1, or off by leaving its 1071
+/// out; the other groups stay. Empty: no record is written.
+fn transparency_record(page: &PageSetup) -> Vec<RawTag> {
+    let mut record = page.file_transparency.clone().unwrap_or_default();
+    if page.plot_transparency == dxf_ext::plot_transparency_on(&record) {
+        return record;
+    }
+    let option = dxf_ext::plot_transparency_groups(&record);
+    if !page.plot_transparency {
+        for i in option.into_iter().rev() {
+            record.remove(i);
+        }
+    } else if let Some(t) = option.first().and_then(|&i| record.get_mut(i)) {
+        t.value = "1".into();
+    } else {
+        record.insert(0, RawTag { code: 1071, value: "1".into() });
+    }
+    record
 }
 
 struct ObjectWritePlan<'a> {

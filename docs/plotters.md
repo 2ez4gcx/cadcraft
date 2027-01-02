@@ -300,8 +300,12 @@ reference's when ByBlock) only when asked, as in AutoCAD:
   setting above, 2 always plots it.
 
 PDF plots write it as alpha (`/ExtGState` with `/ca` and `/CA`), PNG and JPEG plots blend it, SVG plots use
-`opacity`. A plot without transparency is written exactly as before. The DXF plot layout flags
-have no bit for the option, so it isn't saved in DXF or DWG files.
+`opacity`. A plot without transparency is written exactly as before.
+
+DXF and DWG files keep a layout's option not in the plot layout flags but as extended data on its
+LAYOUT object: application `PLOTTRANSPARENCY`, a 1071 of 1. Turning the option off removes the
+1071; a record read with the option off is saved as it was, a 1071 of 0 included. A named page
+setup doesn't keep it yet.
 
 On screen, `TRANSPARENCYDISPLAY` (on by default; the status bar's Transparency button) shows
 transparency; PNG, JPEG and SVG exports of a drawing always draw it.

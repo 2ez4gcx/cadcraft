@@ -862,7 +862,8 @@ pub struct PageSetup {
     /// applied ("Display plot styles"; DXF plot layout flag 2).
     pub show_plot_styles: bool,
     /// Plot objects with their transparency ("Plot transparency"; PLOTTRANSPARENCYOVERRIDE can
-    /// override it). The DXF plot layout flags have no bit for it, so it is not saved in DXF.
+    /// override it). The DXF plot layout flags have no bit for it: a layout's is saved as extended
+    /// data ([`Self::file_transparency`]), a named page setup's is not saved.
     pub plot_transparency: bool,
     /// Explicit paper-space unit for the layout: `Some(true)` for millimetres (plot paper units 1
     /// in DXF), `Some(false)` for inches, or `None` to follow the drawing's `MEASUREMENT` (#1058,
@@ -892,6 +893,12 @@ pub struct PageSetup {
     /// fit, or a page setup made in CADCraft.
     #[serde(skip)]
     pub file_standard_scale: Option<(i64, f64)>,
+    /// The groups of the layout's `PLOTTRANSPARENCY` extended data as the file had them, where
+    /// `plot_transparency` is read from and written to, so a save keeps whatever else is there;
+    /// `None` for a layout without that data or with a damaged record, and for a named page setup
+    /// read from a file.
+    #[serde(skip)]
+    pub file_transparency: Option<Vec<crate::RawTag>>,
 }
 
 impl Default for PageSetup {
@@ -919,6 +926,7 @@ impl Default for PageSetup {
             image_origin: None,
             file_plot_flags: None,
             file_standard_scale: None,
+            file_transparency: None,
         }
     }
 }

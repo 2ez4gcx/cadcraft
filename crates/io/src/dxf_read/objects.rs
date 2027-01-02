@@ -652,6 +652,24 @@ pub(super) fn page_setup(t: &T, tags: &[Tag]) -> PageSetup {
     p
 }
 
+/// A LAYOUT object's page setup: its plot settings ([`page_setup`]) and the "Plot transparency"
+/// option, which is not among them but in the object's `PLOTTRANSPARENCY` xdata. Named page
+/// setups (PLOTSETTINGS objects) are not read so: no public source says they carry it.
+pub(super) fn layout_page_setup(t: &T, tags: &[Tag]) -> PageSetup {
+    let mut p = page_setup(t, tags);
+    let mut record: Vec<_> = crate::dxf_ext::xdata(tags, crate::dxf_ext::PLOT_TRANSPARENCY_APP)
+        .iter()
+        .map(|t| cadcraft_doc::RawTag { code: t.code, value: t.str() })
+        .collect();
+    // A damaged record is left out as a whole.
+    if !crate::dxf_ext::plot_transparency_record_ok(&record) {
+        record.clear();
+    }
+    p.plot_transparency = crate::dxf_ext::plot_transparency_on(&record);
+    p.file_transparency = (!record.is_empty()).then_some(record);
+    p
+}
+
 /// A layout's saved paper-space view (centre, height) from CADCraft xdata.
 fn layout_view(tags: &[Tag]) -> Option<(Vec2, f64)> {
     let list = crate::dxf_ext::xdata_list(crate::dxf_ext::xdata(tags, crate::dxf_ext::APP), "PSVIEW");

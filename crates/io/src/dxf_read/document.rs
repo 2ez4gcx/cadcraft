@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::common::T;
 use super::entities::{entity_extras, entity_plot_style, entity_with_table_budget, insert_attribs, polyline_entity, reference_left_tilted};
-use super::objects::{MAX_OBJECTS, Objects, page_setup};
+use super::objects::{MAX_OBJECTS, Objects, layout_page_setup};
 use super::{
     Block, BlockDef, Color, Common, Drawing, Entity, EntityKind, Handle, HashMap, Layout, LayoutDef, Lineweight, Rx, Tag, Vec2, record_slices,
 };
@@ -368,7 +368,7 @@ pub(super) fn read_objects<'a>(tags: &'a [Tag], objs: &mut Objects<'a>, layout_o
                 t.s(1).unwrap_or_default(),
                 t.i(71).unwrap_or(0) as u32,
                 br.to_ascii_uppercase(),
-                page_setup(&plot, tg),
+                layout_page_setup(&plot, tg),
                 limits(&t),
                 // Its own flags only after the marker: without it, the first 70 is the plot flags.
                 marker.and_then(|_| t.i(70)),
