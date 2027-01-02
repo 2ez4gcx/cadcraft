@@ -663,13 +663,14 @@ impl Session {
         let mut made: Option<String> = None;
         if let Some(name) = layer {
             let d = self.doc_mut()?;
+            let name = d.object_layer_name(name);
             // An existing layer keeps its own spelling: names match without case.
-            common.layer = match d.layer(name) {
+            common.layer = match d.layer(&name) {
                 Some(existing) => existing.name.clone(),
                 None => {
-                    d.ensure_layer(name);
-                    made = Some(name.to_string());
-                    name.to_string()
+                    d.ensure_layer(&name);
+                    made = Some(name.clone());
+                    name
                 }
             };
         }

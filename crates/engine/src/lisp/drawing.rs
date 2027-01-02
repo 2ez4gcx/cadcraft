@@ -986,6 +986,12 @@ fn xdata_app_names(d: &cadcraft_doc::Drawing) -> std::collections::BTreeSet<Stri
         .collect()
 }
 
+/// Whether `entmake` and `entmod` can put an entity on `layer`: a blank name is only good for a
+/// layer a file already holds. (`textbox` reads a list too, and makes no layer.)
+fn usable_layer(ctx: &Ctx<'_>, layer: &str) -> bool {
+    !layer.trim().is_empty() || ctx.s.doc().is_ok_and(|d| d.layer(layer).is_some())
+}
+
 /// The plot style a list gives with its type (380): ByLayer (0) or ByBlock (1). Any other value,
 /// a fraction or a text included, gives none. A list cannot give a named style. As for colour, the
 /// first group after the entity's own subclass marker overrides earlier groups. Otherwise the
@@ -1082,9 +1088,9 @@ pub fn entmake(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
         Ok((k, tags)) if k == "STYLE" => return Ok(Flow::Value(make_style(ctx, list, &tags))),
         _ => {}
     }
-    let (_, common, mut kind, _) = match entity_from_list(ctx, list) {
-        Ok(x) => x,
-        Err(_) => return Ok(Flow::Value(Value::Nil)),
+    let (_, mut common, mut kind, _) = match entity_from_list(ctx, list) {
+        Ok(x) if usable_layer(ctx, &x.1.layer) => x,
+        _ => return Ok(Flow::Value(Value::Nil)),
     };
     if ctx.s.doc().is_ok_and(|d| crate::cmd::unusable_xdata_layer(d, &mut Default::default(), &common.xdata, &[]).is_some()) {
         return Ok(Flow::Value(Value::Nil));
@@ -1112,7 +1118,9 @@ pub fn entmake(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
     }
     let space = ctx.s.space();
     let Ok(d) = ctx.s.doc_mut() else { return Ok(Flow::Value(Value::Nil)) };
-    // A layer entmake names that doesn't exist yet is created.
+    // A layer entmake names that doesn't exist yet is created, named without edge spaces as
+    // LAYER names one. (A member of a block being defined keeps its name until ENDBLK.)
+    common.layer = d.object_layer_name(&common.layer);
     d.ensure_layer(&common.layer);
     let xdata = common.xdata.clone();
     match d.add(&space, common, kind) {
@@ -1292,8 +1300,8 @@ const MAX_PENDING_BLOCK_ENTITIES: usize = 1_000_000;
 
 /// `entmake` of an ENDBLK list: add the block begun to the drawing (redefining one of the same
 /// name) and return its name, generated for an anonymous block. nil without one begun, when its
-/// entities reference the block itself, or when the XDATA of one names a layer that has gone and
-/// can't be made.
+/// entities reference the block itself, when one is on a layer of a blank name that the drawing
+/// no longer has, or when the XDATA of one names a layer that has gone and can't be made.
 fn end_block(ctx: &mut Ctx<'_>) -> Value {
     let Some((mut b, ents)) = ctx.env.pending_block.take() else { return Value::Nil };
     let Ok(d) = ctx.s.doc_mut() else { return Value::Nil };
@@ -1320,11 +1328,19 @@ fn end_block(ctx: &mut Ctx<'_>) -> Value {
         ctx.s.echo(why);
         return Value::Nil;
     }
+    // A blank layer name is only good for a layer the drawing still holds. Before the loop, so
+    // that a refused definition makes no layer.
+    if ents.iter().any(|e| e.common.layer.trim().is_empty() && d.layer(&e.common.layer).is_none()) {
+        return Value::Nil;
+    }
     // A layer a member's XDATA names can have gone since it was listed (its xref detached).
     if ents.iter().any(|e| crate::cmd::gone_xdata_layer(d, &e.common.xdata)) {
         return Value::Nil;
     }
     for mut e in ents {
+        // The layer can have been renamed or removed since the member was listed: one made here
+        // loses edge spaces, as any new name does.
+        e.common.layer = d.object_layer_name(&e.common.layer);
         d.ensure_layer(&e.common.layer);
         e.handle = d.new_handle();
         b.entities.push(e);
@@ -1479,8 +1495,8 @@ pub fn entmod(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
         return Ok(Flow::Value(Value::Nil));
     }
     let (kind_name, mut common, mut kind, xdata) = match entity_from_groups_of(ctx, list, listed_kind, listed_tags.clone()) {
-        Ok(x) => x,
-        Err(_) => return Ok(Flow::Value(Value::Nil)),
+        Ok(x) if usable_layer(ctx, &x.1.layer) => x,
+        _ => return Ok(Flow::Value(Value::Nil)),
     };
     // entmod changes an entity, never its type.
     if !kind_name.eq_ignore_ascii_case(old.kind.dxf_name()) {
@@ -1612,6 +1628,7 @@ pub fn entmod(ctx: &mut Ctx<'_>, a: Vec<Value>) -> Result<Flow, LispError> {
         }
     }
     let Ok(d) = ctx.s.doc_mut() else { return Ok(Flow::Value(Value::Nil)) };
+    common.layer = d.object_layer_name(&common.layer);
     d.ensure_layer(&common.layer);
     let ok = d
         .modify_entity(h, |e| {

@@ -552,6 +552,29 @@ impl Drawing {
         self.layouts.by_name(name)
     }
 
+    /// The name to use when `given` names the layer of an object: `given` itself when the drawing
+    /// has that layer (a file can hold a name with edge spaces), else `given` without leading
+    /// and trailing spaces, as a new layer is named: AutoCAD 2025 refuses to open a DXF with such
+    /// a name (issue #4385). A blank `given` is returned as it is.
+    pub fn new_layer_name<'a>(&self, given: &'a str) -> &'a str {
+        let trimmed = given.trim();
+        if trimmed.is_empty() || self.layer(given).is_some() { given } else { trimmed }
+    }
+
+    /// The layer an object goes on when `given` names it: [`Self::new_layer_name`], except that a
+    /// layer differing from the trimmed name only in letter case, beyond ASCII too, is that layer.
+    /// Dropping the spaces would otherwise make a second one AutoCAD takes for the same.
+    pub fn object_layer_name(&self, given: &str) -> String {
+        let name = self.new_layer_name(given);
+        if name != given && self.layer(name).is_none() {
+            let key = name_key(name);
+            if let Some(l) = self.layers.iter().find(|l| name_key(&l.name) == key) {
+                return l.name.clone();
+            }
+        }
+        name.to_string()
+    }
+
     /// Add a layer if missing; returns whether it was created.
     pub fn ensure_layer(&mut self, name: &str) -> bool {
         if self.layer(name).is_some() {

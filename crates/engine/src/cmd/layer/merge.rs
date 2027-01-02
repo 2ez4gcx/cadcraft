@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::super::blocks::{object_attribs, object_attribs_mut, referenced_block};
 use super::super::{bad, find_command, str_param};
+use super::spaced_name_miss;
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
 /// Layers whose names carry `|` belong to an attached xref and are managed by it.
@@ -56,7 +57,11 @@ fn source_refusal(d: &Drawing, name: &str, delete: bool) -> Option<String> {
 fn resolve_sources(d: &Drawing, cmd: &str, names: &[String], delete: bool) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for n in names {
-        let l = d.layer(n.trim()).ok_or_else(|| bad(cmd, format!("no layer `{}`", n.trim())))?;
+        if let Some(why) = spaced_name_miss(d, n) {
+            return Err(bad(cmd, why));
+        }
+        // A layer a file names with edge spaces is that layer, not the one without them.
+        let l = d.layer(d.new_layer_name(n)).ok_or_else(|| bad(cmd, format!("no layer `{}`", n.trim())))?;
         if let Some(why) = source_refusal(d, &l.name, delete) {
             return Err(bad(cmd, why));
         }
@@ -346,8 +351,9 @@ fn lower_set(names: &[String]) -> HashSet<String> {
 /// delete the `from` layers. Merging away the current layer makes the target current. If a hatch
 /// loses its association, the reply includes the warning in `notes`.
 pub(super) fn run_laymrg(s: &mut Session, p: &Value) -> Result<Value> {
-    let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad("laymrg", "`to` is required"))?;
+    let to = str_param(p, "to").ok_or_else(|| bad("laymrg", "`to` is required"))?;
     let d = s.doc()?;
+    let to = d.new_layer_name(to);
     let target = d.layer(to).ok_or_else(|| bad("laymrg", format!("no layer `{to}`")))?.name.clone();
     if xref_layer(&target) {
         return Err(bad("laymrg", format!("cannot merge into xref-dependent layer \"{target}\"")));
@@ -474,7 +480,12 @@ impl LayerRemove {
 
     fn add_source(&mut self, s: &mut Session, name: &str) {
         let Some(d) = s.try_doc() else { return };
-        let Some(l) = d.layer(name.trim()) else {
+        // A source is removed, so as in the JSON form it is taken only as the drawing spells it.
+        if let Some(why) = spaced_name_miss(d, name) {
+            s.echo(why);
+            return;
+        }
+        let Some(l) = d.layer(d.new_layer_name(name)) else {
             s.echo(format!("Layer \"{}\" not found.", name.trim()));
             return;
         };
@@ -491,7 +502,7 @@ impl LayerRemove {
 
     fn set_target(&mut self, s: &mut Session, name: &str) {
         let Some(d) = s.try_doc() else { return };
-        let Some(l) = d.layer(name.trim()) else {
+        let Some(l) = d.layer(d.new_layer_name(name)) else {
             s.echo(format!("Layer \"{}\" not found.", name.trim()));
             return;
         };
@@ -531,6 +542,15 @@ impl LayerRemove {
     /// Run the JSON body directly: the running command records the single undo step.
     fn apply(&self, s: &mut Session) -> Result<Step> {
         let spec = find_command(self.id()).ok_or_else(|| EngineError::UnknownCommand(self.id().into()))?;
+        // A layer chosen before the question was answered may be gone by now. The JSON body would
+        // then refuse a source, or take the target without its edge spaces, which can be another
+        // layer.
+        let d = s.doc()?;
+        let gone = self.sources.iter().chain(&self.target).find(|n| n.trim() != n.as_str() && d.layer(n).is_none());
+        if let Some(gone) = gone {
+            s.echo(format!("no layer `{gone}`"));
+            return Ok(Step::Done);
+        }
         let p = match &self.target {
             Some(t) if !self.delete => json!({ "from": self.sources, "to": t }),
             _ => json!({ "names": self.sources }),
@@ -597,9 +617,21 @@ impl Interactive for LayerRemove {
                 }
             }
             (Stage::SourceName, Input::Text(t) | Input::Keyword(t)) => {
-                // Layer names never contain commas: a list adds each one.
-                for n in t.split(',').map(str::trim).filter(|n| !n.is_empty()).take(1000) {
-                    self.add_source(s, n);
+                // Layer names never contain commas: a list adds each one. Each goes as typed, so a
+                // file's spaced name finds its own layer first.
+                let last = t.matches(',').count();
+                for (i, n) in t.split(',').enumerate().filter(|(_, n)| !n.trim().is_empty()).take(1000) {
+                    // Spaces around a comma separate, unless a layer is spelled with them.
+                    let mut name = n;
+                    if s.try_doc().is_some_and(|d| d.layer(n).is_none()) {
+                        if i > 0 {
+                            name = name.trim_start();
+                        }
+                        if i < last {
+                            name = name.trim_end();
+                        }
+                    }
+                    self.add_source(s, name);
                 }
                 self.stage = Stage::Source;
             }
