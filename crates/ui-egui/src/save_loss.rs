@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use cadcraft_engine::autosave::isavebak;
-use cadcraft_engine::cmd::file::{Version, backup_path, drawing_version, loss_on_save, save_keeps_current};
+use cadcraft_engine::cmd::file::{SPLINE_FIT_DATA, Version, backup_path, drawing_version, loss_on_save, save_keeps_current};
 use craft::ui::sections::DialogRole;
 use serde_json::{Value, json};
 
@@ -192,9 +192,16 @@ pub fn prompt(app: &mut CadApp, ui: &mut egui::Ui) {
     } else {
         crate::tl!("Backup copies are off, so the current file will be replaced.").to_string()
     };
+    let mut paragraphs = vec![crate::tf!("This format can't keep these objects yet: {objects}.", objects = pending.summary()), keeps.to_string()];
+    if pending.loss.lost.contains_key(SPLINE_FIT_DATA) {
+        let why = crate::tl!(
+            "DWG before 2013 saves square-root and uniform fit splines as control-point splines, without editable fit points, fit settings, tolerance or end tangents. Save as 2013 or later to keep fit-point editing."
+        );
+        paragraphs.push(why.to_string());
+    }
     let prompt = crate::modal::SavePrompt {
         title: crate::tf!("Saving {name} will remove content", name = file),
-        paragraphs: vec![crate::tf!("This format can't keep these objects yet: {objects}.", objects = pending.summary()), keeps.to_string()],
+        paragraphs,
         note: Some(on_disk),
         width: Some(craft::ui::contract::LeastWidth::Points(410)),
     };
