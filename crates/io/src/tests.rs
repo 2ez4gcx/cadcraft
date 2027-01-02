@@ -7264,6 +7264,20 @@ fn a_dwg_counts_the_fit_splines_it_keeps_as_curves_and_keeps_fit_points_without_
     assert_eq!(lost(&d, Version::R2010), 3);
     assert_eq!(lost(&d, Version::R2013), 0);
 
+    // A `*D` picture is written only while a dimension uses it: the one nothing names is left out
+    // of the file, so it loses nothing.
+    let mut d = Drawing::new_imperial();
+    for (name, handle) in [("*D1", 0x500), ("*D2", 0x501)] {
+        let mut b = Block::new(name);
+        b.entities.push(Entity::new(Handle(handle), EntityKind::Spline(sqrt.clone())));
+        d.blocks.insert(name.into(), std::sync::Arc::new(b));
+    }
+    let picture = Dimension { block: Some("*D1".into()), ..dim(DimKind::Aligned, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)) };
+    d.add(&Space::Model, Common::default(), EntityKind::Dimension(picture)).unwrap();
+    assert_eq!(lost(&d, Version::R2010), 1);
+    let bridge = crate::dxf_write::dwg_bridge(&d, Version::R2010).unwrap().0;
+    assert_eq!(bridge.lines().filter(|l| l.trim() == "SPLINE").count(), 1);
+
     let mut flat = sqrt;
     flat.knots.iter_mut().for_each(|k| *k = 0.0);
     assert!(flat.is_valid());

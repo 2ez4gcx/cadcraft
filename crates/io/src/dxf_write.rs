@@ -493,9 +493,13 @@ pub fn dwg_compat_lost(d: &Drawing, version: Version) -> craft_dwg::Unwritten {
 }
 
 /// The fit splines a DWG of `version` keeps as curves only ([`entity::drops_fit_data`]): those of
-/// model space, the layouts and the blocks the file holds (an xref's stay in its own file).
+/// model space, the layouts and the blocks the file holds (an xref's stay in its own file, and a
+/// dimension picture no dimension uses is left out).
 fn splines_losing_fit_data(d: &Drawing, version: Version) -> usize {
-    let own = d.blocks.values().filter(|b| b.xref_path.is_none() && !b.name.contains('|'));
+    let plan = blocks::dim_block_plan(d);
+    let pictures: HashSet<String> = plan.reuse.values().map(|b| b.name.to_ascii_uppercase()).collect();
+    let written = |name: &str| !plan.skip.contains(name) || pictures.contains(name);
+    let own = d.blocks.values().filter(|b| b.xref_path.is_none() && !b.name.contains('|') && written(&b.name.to_ascii_uppercase()));
     let stores = std::iter::once(&d.model).chain(d.layouts.iter().map(|l| &l.entities)).chain(own.map(|b| &b.entities));
     let lost = |e: &&std::sync::Arc<Entity>| matches!(&e.kind, cadcraft_doc::EntityKind::Spline(s) if entity::drops_fit_data(s, version));
     stores.map(|s| s.iter().filter(lost).count()).sum()
